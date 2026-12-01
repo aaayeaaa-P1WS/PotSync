@@ -727,6 +727,7 @@ class MainWindow(QMainWindow):
                                 f"请关闭占用该端口的程序，或在服务器栏换个端口再试。")
             return
         self._host_port = port
+        self._tunnel_notice_shown = False
         lan_ip = pick_lan_ip(port)
         lan = f"{lan_ip}:{port}"
         self.editServer.setText(lan)
@@ -751,7 +752,10 @@ class MainWindow(QMainWindow):
         self.tunnel = TunnelManager(
             on_ready=lambda ep: self._sigTunnelReady.emit(ep),
             on_error=lambda e: self._sigTunnelFailed.emit(e),
-            on_status=lambda s: self._sigTunnelStatus.emit(s))
+            on_status=lambda s: self._sigTunnelStatus.emit(s),
+            # 失败后按 30/90/180 秒退避自动重试：朋友的网络一般几十秒就恢复，
+            # 不用让用户盯着界面手动点「重试公网」。
+            retry_delays=(30, 90, 180))
         preferred = self.cfg.get("tunnel_provider") or None
         self._log("正在后台建立公网入口（几种方式同时尝试，谁先通就用谁）…")
         self.tunnel.start(local_port, preferred=preferred)
@@ -774,6 +778,11 @@ class MainWindow(QMainWindow):
         self._tunnel_state = "ready"
         self._tunnel_msg = ""
         self._public_ready_at = time.monotonic()
+        if getattr(ep, "unverified", False):
+            self._log(f"公网入口已建立但本机自测不通（{ep.provider}）："
+                      f"{ep.display}，可让异地好友直接试")
+            self.status.showMessage(
+                "公网入口已建立；本机网络访问不到该域名，已让好友试一下", 8000)
         self.cfg["tunnel_provider"] = ep.provider
         save_config(self.cfg)
         self._log(f"公网入口已就绪（{ep.provider}）：{ep.display}")
@@ -793,6 +802,21 @@ class MainWindow(QMainWindow):
         self.status.showMessage(
             "公网入口未建立，本房间目前只能局域网加入（可点「重试公网」）", 8000)
         self._update_reach()
+        # 每个房间只解释一次，避免反复弹窗；后台还会按 30/90/180 秒自动重试。
+        if not getattr(self, "_tunnel_notice_shown", False):
+            self._tunnel_notice_shown = True
+            ui_message.warn(
+                self, "公网入口没有建立，但房间已经开好了",
+                "当前网络把三种免费隧道（cloudflared / bore / pinggy）都拦住了，"
+                "这不是房间创建失败：同一个局域网里的好友现在就能加入。\n\n"
+                "异地好友怎么办，按难易顺序试：\n"
+                "1. 打开代理（或用手机热点）后点「重试公网」；\n"
+                "2. 两台电脑都装 Tailscale 之类的组网工具，把对方的组网 IP 填进"
+                "「服务器地址」，不用公网隧道；\n"
+                "3. 自己有云服务器的话，在上面跑 server/server.py，"
+                "把公网地址填进「服务器地址」。\n\n"
+                f"每种隧道失败的具体原因：\n{msg}\n\n"
+                "程序会在 30/90/180 秒后自动再试，也可以随时手动点「重试公网」。")
 
     # ---------- 公网状态展示 / 重试 ----------
 
@@ -819,7 +843,9 @@ class MainWindow(QMainWindow):
         elif self._tunnel_state == "ready" and self.public_endpoint is not None:
             ep = self.public_endpoint
             text = f"公网：{ep.display}"
-            if not self._copy_link_ready():
+            if getattr(ep, "unverified", False):
+                text += "（本机网络测不通，异地可试；也可点「重试公网」）"
+            elif not self._copy_link_ready():
                 text += "（正在确认稳定性…）"
             elif ep.provider == "pinggy":
                 text += "（约 60 分钟后过期，需重建）"
@@ -937,6 +963,7 @@ class MainWindow(QMainWindow):
         self._ensure_connected(("join", code))
 
     def _leave_room(self) -> None:
+        self._tunnel_notice_shown = False
         self._stop_tunnel()
         self.net.leave_room()
         # 关键：这里必须彻底断开并结束重连循环，否则退出房间后网络线程还会

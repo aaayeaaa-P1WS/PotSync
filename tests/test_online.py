@@ -138,6 +138,38 @@ def test_race_falls_back_when_https_blocked():
         mgr.stop()
 
 
+def test_soft_https_when_nothing_verified():
+    """全网只有 HTTPS 通道、且本机自测被墙时，按「未自测」接受而不是直接失败。"""
+    blocked = FakeProvider("pinggy", "https",
+                           "https://demo.run.pinggy-free.link", delay=0.0)
+    mgr, status, errors, ready = _manager()
+
+    def verify(self, endpoint, timeout=None, proc=None):
+        self._verification_error = (
+            "直连: RemoteDisconnected: Remote end closed connection without response")
+        return False
+
+    try:
+        with patch.object(tunnel, "PROVIDERS", [blocked]), \
+                patch.object(tunnel.TunnelManager, "_verify_endpoint", verify):
+            mgr._run(8765)
+        assert ready, errors
+        assert ready[0].unverified is True, "应标记为未自测"
+        assert ready[0].provider == "pinggy"
+        print("PASS  本机自测被墙时，HTTPS 入口按未自测接受")
+    finally:
+        mgr.stop()
+
+
+def test_control_precheck_skips_blocked_provider():
+    """控制端口连不上的通道要被跳过，不再白等十几秒。"""
+    provider = tunnel.TunnelProvider()
+    provider.control = ("127.0.0.1", 1)      # 没人监听
+    ok, why = tunnel.TunnelManager._control_reachable(provider, timeout=0.5)
+    assert ok is False and "连不上" in why, (ok, why)
+    print("PASS  控制端口不可达的通道会被跳过")
+
+
 # --------------------------------------------------------------------------- #
 # 2. Pinggy 输出解析
 # --------------------------------------------------------------------------- #
@@ -409,6 +441,8 @@ def main() -> int:
     test_endpoint_kind_and_display()
     test_race_prefers_https()
     test_race_falls_back_when_https_blocked()
+    test_soft_https_when_nothing_verified()
+    test_control_precheck_skips_blocked_provider()
     test_pinggy_parse_line()
     test_clock_uses_min_rtt_sample()
     test_rtt_jitter()

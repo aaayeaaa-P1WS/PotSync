@@ -30,6 +30,7 @@ import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -98,6 +99,9 @@ class PublicEndpoint:
         self.provider = provider
         self.kind = kind or ("https" if provider in ("cloudflared", "pinggy")
                              else "tcp")
+        # 地址已分配、但本机网络访问不到该域名（被墙）时为 True：
+        # 入口大概率对异地的朋友可用，只是本机测不出来。
+        self.unverified = False
 
     @property
     def display(self) -> str:
@@ -138,6 +142,9 @@ class TunnelProvider:
     name = "base"
     kind = "https"          # https: 用 HTTP GET 校验；tcp: 用 TCP 连接校验
     requires_registration = False
+    # 控制服务器（host, port）：竞速前先做一次 TCP 探测，
+    # 被网络拦掉的直接跳过，省得白等十几秒。
+    control = None
 
     def binary(self) -> Path:
         raise NotImplementedError
@@ -169,6 +176,7 @@ class TunnelProvider:
 
 class CloudflaredProvider(TunnelProvider):
     name = "cloudflared"
+    control = ("region1.v2.argotunnel.com", 7844)
     requires_registration = True
 
     def binary(self) -> Path:
@@ -198,6 +206,7 @@ class CloudflaredProvider(TunnelProvider):
 
 class BoreProvider(TunnelProvider):
     name = "bore"
+    control = ("bore.pub", 7835)
     kind = "tcp"
 
     def binary(self) -> Path:
@@ -238,6 +247,7 @@ class PinggyProvider(TunnelProvider):
     """
 
     name = "pinggy"
+    control = ("a.pinggy.io", 443)
     kind = "https"
     PINGGY_RE = re.compile(
         r"https://([a-z0-9-]+\.(?:run\.pinggy-free\.link|free\.pinggy\.net))")
@@ -376,7 +386,8 @@ class TunnelManager:
     def __init__(self,
                  on_ready: Callable[[PublicEndpoint], None],
                  on_error: Callable[[str], None],
-                 on_status: Optional[Callable[[str], None]] = None) -> None:
+                 on_status: Optional[Callable[[str], None]] = None,
+                 retry_delays: Optional[tuple] = None) -> None:
         self._on_ready = on_ready
         self._on_error = on_error
         self._on_status = on_status or (lambda m: None)
@@ -394,6 +405,10 @@ class TunnelManager:
         self._errors: list = []
         self._thread: Optional[threading.Thread] = None
         self._stopped = threading.Event()
+        # None => 旧语义（首轮 + 立刻再试一次）；元组则按秒数排队重试，
+        # 主程序传 (30, 90, 180)，网络恢复后能自动接上。
+        self._retry_delays = retry_delays
+        self.retry_round = 0
 
     @property
     def running(self) -> bool:
@@ -496,6 +511,19 @@ class TunnelManager:
             self._thread.start()
             down_since = 0.0
 
+    @staticmethod
+    def _control_reachable(provider, timeout: float = 3.0) -> tuple:
+        """控制端口能否连上；返回 (ok, 说明)。"""
+        target = getattr(provider, "control", None)
+        if not target:
+            return True, ""
+        host, port = target
+        try:
+            with socket.create_connection((host, int(port)), timeout=timeout):
+                return True, ""
+        except OSError as exc:
+            return False, f"{host}:{port} 连不上（{type(exc).__name__}，多半是网络拦截）"
+
     def _providers_for(self, preferred: Optional[str]) -> list:
         health = _load_health()
         now = time.time()
@@ -524,6 +552,21 @@ class TunnelManager:
                     if self._stopped.is_set():
                         return
                     time.sleep(0.1)
+        delays = self._retry_delays
+        if delays:
+            for delay in delays:
+                if self._stopped.is_set():
+                    return
+                self.retry_round += 1
+                self._on_status(
+                    f"公网入口没打通，{delay} 秒后再试；局域网现在就能用")
+                deadline = time.monotonic() + delay
+                while time.monotonic() < deadline:
+                    if self._stopped.is_set():
+                        return
+                    time.sleep(0.2)
+                if self._run_once(local_port, preferred):
+                    return
         if not self._stopped.is_set():
             self._on_error(getattr(self, "_last_errors", "所有隧道方式均失败"))
 
@@ -536,6 +579,20 @@ class TunnelManager:
         results: "queue.Queue" = queue.Queue()
         threads = []
         https_threads = []
+        reachable = []
+        for provider in providers:
+            ok, why = self._control_reachable(provider)
+            if ok:
+                reachable.append(provider)
+            else:
+                log.warning("%s 跳过：%s", provider.name, why)
+                results.put(("fail", provider.name, why))
+        if not reachable:
+            self._last_errors = "；".join(
+                f"{p.name}: 控制端口不可达" for p in providers)
+            self._on_status("当前网络把所有隧道服务都拦了")
+            return False
+        providers = reachable
         names = "、".join(p.name for p in providers)
         self._on_status(f"正在同时尝试 {names} …")
         for provider in providers:
@@ -555,6 +612,7 @@ class TunnelManager:
 
         deadline = time.monotonic() + RACE_TOTAL_S
         endpoint = None
+        soft = None
         fallback = None
         fallback_at = 0.0
         https_pending = set()
@@ -568,6 +626,10 @@ class TunnelManager:
             if item is not None:
                 if item[0] == "pending":
                     https_pending.add(item[1])
+                elif item[0] == "soft":
+                    soft = item[1]
+                    log.warning("%s 入口已建立但未通过自测，先记为兜底",
+                                soft.provider)
                 elif item[0] == "ok":
                     ep = item[1]
                     if ep.kind == "https":
@@ -581,6 +643,10 @@ class TunnelManager:
                     https_pending.discard(item[1])
                     errors.append(f"{item[1]}: {item[2]}")
             all_done = all(not t.is_alive() for t in threads)
+            if fallback is None and soft is not None and all_done:
+                log.warning("没有可验证的入口，采用未自测的 %s 入口", soft.provider)
+                endpoint = soft
+                break
             if fallback is not None and all_done:
                 log.info("HTTPS 入口未就绪，使用 TCP 兜底：%s（%s）",
                          fallback.display, "；".join(errors) or "无错误")
@@ -601,6 +667,8 @@ class TunnelManager:
                              fallback.display, "；".join(errors) or "无错误")
                     endpoint = fallback
                     break
+        if endpoint is None and soft is not None:
+            endpoint = soft
         if self._stopped.is_set():
             self._cleanup_losers(None)
             return True
@@ -651,6 +719,21 @@ class TunnelManager:
                 proc=self._live.get(name))
             if not verified:
                 reason = getattr(self, "_verification_error", "公网地址未生效")
+                network_level = any(
+                    key in reason for key in
+                    ("域名", "TLS", "RemoteDisconnected", "10054", "timed out",
+                     "超时", "Connection reset", "handshake"))
+                if endpoint.kind == "https" and network_level:
+                    # 本机访问不到 ≠ 朋友访问不到：免费隧道域名在国内常被拦，
+                    # 但隧道本身已经建好。这里按「已建立、未自测」接受，
+                    # 由用户让好友实际试一次，比直接报失败有用。
+                    endpoint.unverified = True
+                    log.warning("%s 入口已建立，但本机自测失败（%s），"
+                                "按未自测接受", name, reason)
+                    self._on_status(
+                        f"{name} 入口已建立，但本机网络测不通（异地可能可用）")
+                    results.put(("soft", endpoint))
+                    return
                 if "域名" in reason or "TLS" in reason:
                     _mark_health(name, ok=False)
                 results.put(("fail", name, reason))

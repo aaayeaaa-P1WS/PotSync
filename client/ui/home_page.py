@@ -92,6 +92,25 @@ def build_home(window) -> QWidget:
     v.addLayout(header)
     v.addSpacing(4)
 
+    # ---------------- 操作进度条（创建 / 加入房间时出现，可随时取消）
+    window.opBar = QFrame()
+    window.opBar.setObjectName("opBar")
+    op_row = QHBoxLayout(window.opBar)
+    op_row.setContentsMargins(14, 8, 8, 8)
+    op_row.setSpacing(10)
+    window.lblOp = QLabel("")
+    window.lblOp.setObjectName("opText")
+    window.lblOp.setWordWrap(True)
+    window.btnCancelOp = QPushButton("取消")
+    window.btnCancelOp.setObjectName("outlineBtn")
+    window.btnCancelOp.setMinimumHeight(28)
+    window.btnCancelOp.setCursor(Qt.PointingHandCursor)
+    window.btnCancelOp.clicked.connect(window._cancel_op)
+    op_row.addWidget(window.lblOp, 1)
+    op_row.addWidget(window.btnCancelOp)
+    window.opBar.setVisible(False)
+    v.addWidget(window.opBar)
+
     # ---------------- 个人资料
     card, box = _card("个人资料", "昵称会显示在房间成员列表里，随时可以改。")
     row = QHBoxLayout()

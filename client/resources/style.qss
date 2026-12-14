@@ -586,3 +586,29 @@ QLabel#hintText {
     background: transparent;
     border: none;
 }
+
+
+/* ---------- 公网连接状态（四态 + 失败） ---------- */
+QLabel#reachState {
+    font-size: 13px;
+    font-weight: 600;
+    color: $text_muted;
+}
+QLabel#reachState[reach="off"] { color: $text_muted; }
+QLabel#reachState[reach="connecting"] { color: $accent_text; }
+QLabel#reachState[reach="connected"] { color: $success; }
+QLabel#reachState[reach="unverified"] { color: $warn; }
+QLabel#reachState[reach="failed"] { color: $danger; }
+QLabel#reachDetail {
+    color: $text_dim;
+    font-size: 12px;
+}
+QFrame#opBar {
+    background: $surface_alt_a;
+    border: 1px solid $border_a;
+    border-radius: $radius_small;
+}
+QLabel#opText {
+    color: $text_dim;
+    font-size: 13px;
+}

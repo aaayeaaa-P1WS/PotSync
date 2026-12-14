@@ -81,6 +81,8 @@ def test_failed_public_check_is_bounded_and_diagnosable():
         with patch.object(tunnel, "PROVIDERS", [provider]), \
                 patch.object(tunnel, "STARTUP_TIMEOUT", 2), \
                 patch.object(tunnel, "PUBLIC_ENDPOINT_TIMEOUT", 0.6), \
+                patch.object(tunnel, "EXTERNAL_VERIFY_ENABLED", False), \
+                patch.object(tunnel, "system_proxy_url", return_value=""), \
                 patch.object(TunnelManager, "_open_public_url",
                              side_effect=OSError("模拟 DNS 尚未生效")) as request:
             started = time.monotonic()
@@ -115,6 +117,8 @@ def test_public_check_retries_until_ready():
     manager = TunnelManager(lambda ep: None, lambda error: None)
     with patch.object(tunnel, "PUBLIC_ENDPOINT_TIMEOUT", 2), \
             patch.object(manager._stopped, "wait", return_value=False), \
+            patch.object(tunnel, "EXTERNAL_VERIFY_ENABLED", False), \
+            patch.object(tunnel, "system_proxy_url", return_value=""), \
             patch.object(TunnelManager, "_open_public_url",
                          side_effect=[OSError("直连暂时失败"), OSError("代理暂时失败"),
                                       HealthyResponse()]) as request:
@@ -125,7 +129,9 @@ def test_public_check_retries_until_ready():
 
 def test_public_check_uses_either_route():
     manager = TunnelManager(lambda ep: None, lambda error: None)
-    with patch.object(TunnelManager, "_open_public_url",
+    with patch.object(tunnel, "system_proxy_url", return_value=""), \
+            patch.object(tunnel, "EXTERNAL_VERIFY_ENABLED", False), \
+            patch.object(TunnelManager, "_open_public_url",
                       side_effect=[OSError("直连 TLS 中断"), HealthyResponse()]) as request:
         assert manager._verify_endpoint(public_endpoint())
         assert request.call_args_list[0].kwargs["direct"] is True

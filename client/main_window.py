@@ -15,6 +15,7 @@ import logging
 import re
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Optional, Tuple
@@ -167,6 +168,8 @@ class MainWindow(QMainWindow):
     _sigFirewall = pyqtSignal(bool, str)            # 防火墙权限申请结果（线程转投）
     _sigUpdateResult = pyqtSignal(bool, object, str)  # 检查更新结果(静默?, UpdateInfo|None, 错误)（线程转投）
     _sigUpdateReady = pyqtSignal(str, bool, str)      # 更新包下载结果(新exe路径, 成功?, 错误)（线程转投）
+    _sigPortProbed = pyqtSignal(int, str)              # 端口占用探测结果（线程转投）：port, busy/free
+    _sigServerChecked = pyqtSignal(int, bool, str, str)  # 中继自检完成（线程转投）：port, ok, err, lan_ip
 
     def __init__(self) -> None:
         super().__init__()
@@ -203,6 +206,12 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._resuming = False
         self._members: list = []
+        # 可取消的前台操作（创建 / 加入房间）
+        self._op: Optional[str] = None
+        self._op_cancel = threading.Event()
+        # 正在后台收尾的 disconnect（避免新旧两条网络线程重叠）
+        self._net_stopping = threading.Event()
+        self._tunnel_epoch = 0
 
         self._build_ui()
         self._wire()
@@ -530,6 +539,8 @@ class MainWindow(QMainWindow):
 
     def _wire(self) -> None:
         self._sigServerStarted.connect(self._on_server_started)
+        self._sigPortProbed.connect(self._on_port_probed)
+        self._sigServerChecked.connect(self._on_server_checked)
         self._sigTunnelReady.connect(self._on_tunnel_ready)
         self._sigTunnelFailed.connect(self._on_tunnel_failed)
         self._sigTunnelStatus.connect(self._on_tunnel_status)
@@ -601,8 +612,84 @@ class MainWindow(QMainWindow):
 
     # ================= 房间进出 =================
 
+    # ================= 操作进度 / 取消 =================
+
+    def _begin_op(self, kind: str) -> None:
+        """开始一个可取消的前台操作：创建 / 加入房间。"""
+        self._op = kind
+        self._op_cancel = threading.Event()
+        for b in (getattr(self, "btnCreate", None), getattr(self, "btnJoin", None),
+                  getattr(self, "btnJoinClip", None)):
+            if b is not None:
+                b.setEnabled(False)
+        text = ("正在创建房间…（本地秒开，公网入口在后台连接）"
+                if kind == "create" else "正在加入房间…")
+        self._show_op_bar(text)
+
+    def _show_op_bar(self, text: str = "") -> None:
+        bar = getattr(self, "opBar", None)
+        if bar is None:
+            return
+        if text and getattr(self, "lblOp", None) is not None:
+            self.lblOp.setText(text)
+        bar.setVisible(bool(text))
+
+    def _end_op(self) -> None:
+        self._op = None
+        self._show_op_bar("")
+        for b in (getattr(self, "btnCreate", None), getattr(self, "btnJoin", None),
+                  getattr(self, "btnJoinClip", None)):
+            if b is not None:
+                b.setEnabled(True)
+
+    def _op_cancelled(self) -> bool:
+        return self._op is None or self._op_cancel.is_set()
+
+    def _cancel_op(self) -> None:
+        """取消正在进行的创建/加入：界面立刻恢复可操作，收尾放后台。"""
+        if self._op is None:
+            return
+        self._op_cancel.set()
+        self._pending = None
+        self._try_ports = []
+        self._log("已取消当前操作")
+        self.status.showMessage("已取消", 3000)
+        self._end_op()
+        self._stop_tunnel()
+        self._tunnel_state = "off"
+        self._stop_embedded(wait=False)
+        self._disconnect_net_async()
+        self._set_conn("bad", "● 未连接")
+        self._set_badge("未连接", "bad")
+        self._update_reach()
+        self._go_home()
+
+    def _disconnect_net_async(self) -> None:
+        """后台线程里做 net.disconnect() 的 join，界面不卡；期间新的连接请求会稍等。"""
+        if self._net_stopping.is_set():
+            return
+        self._net_stopping.set()
+        net = self.net
+
+        def work() -> None:
+            try:
+                net.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                self._net_stopping.clear()
+
+        threading.Thread(target=work, daemon=True, name="potsync-net-stop").start()
+
     def _ensure_connected(self, pending: tuple,
                           endpoint: Optional[Tuple[str, int]] = None) -> None:
+        if self._op is None and self._op_cancel.is_set():
+            return
+        if self._net_stopping.is_set():
+            # 上一次断开还在收尾：稍等再连，避免两条网络线程重叠
+            self._pending = pending
+            QTimer.singleShot(120, lambda: self._ensure_connected(pending, endpoint))
+            return
         self._persist()
         if self.net.connected:
             self._pending = None
@@ -620,6 +707,10 @@ class MainWindow(QMainWindow):
             self.net.join_room(pending[1], self._nickname())
 
     def _create_room(self) -> None:
+        if self._op is not None:
+            return
+        self._persist()
+        self._begin_op("create")
         if self.chkHost.isChecked() and not (self.embedded and self.embedded.running):
             self._start_embedded_then_create()
         else:
@@ -640,7 +731,7 @@ class MainWindow(QMainWindow):
             if self._server_before_host:
                 self.editServer.setText(self._server_before_host)
             self._stop_tunnel()
-            self._stop_embedded()
+            self._stop_embedded(wait=False)
         self._update_reach()
 
     def _start_embedded_then_create(self) -> None:
@@ -650,13 +741,26 @@ class MainWindow(QMainWindow):
         self._try_next_port()
 
     def _try_next_port(self) -> None:
+        if self._op_cancelled():
+            return
         if not self._try_ports:
+            self._end_op()
             ui_message.warn(self, "内置服务器启动失败",
                                 "本机 10 个连续端口均被占用，请在服务器栏更换端口后重试。")
             return
         port = self._try_ports.pop(0)
-        if self._port_in_use(port):
-            # 已有别的程序在这个端口上监听：直接换下一个，别去抢绑定
+        self.status.showMessage(f"正在检查端口 {port} 是否可用…", 3000)
+        threading.Thread(target=self._probe_port_worker, args=(port,),
+                         daemon=True, name="potsync-port-probe").start()
+
+    def _probe_port_worker(self, port: int) -> None:
+        busy = self._port_in_use(port)
+        self._sigPortProbed.emit(port, "busy" if busy else "free")
+
+    def _on_port_probed(self, port: int, state: str) -> None:
+        if self._op_cancelled():
+            return
+        if state == "busy":
             self._log(f"端口 {port} 已被其它程序占用，改用下一个端口…")
             self._try_next_port()
             return
@@ -700,17 +804,37 @@ class MainWindow(QMainWindow):
         return False, f"回环端口返回的不是中继服务（{head or '无响应'}）"
 
     def _on_server_started(self, ok: bool, port: int, err: str) -> None:
+        if self._op_cancelled() or self.embedded is None:
+            return
+        if getattr(self.embedded, "port", -1) != port:
+            return
         if not ok:
             # 端口被占用则自动尝试下一个
             if self._try_ports and ("address" in err.lower() or "10048" in err
                                     or "占用" in err or "bind" in err.lower()):
                 self._log(f"端口 {port} 被占用，尝试下一个端口…")
+                self.embedded = None
                 self._try_next_port()
                 return
+            self._end_op()
             ui_message.warn(self, "内置服务器启动失败",
                                 f"无法在本机启动服务器：\n{err}")
             return
+        # 回环自检和局域网地址挑选放到后台线程，界面不卡
+        self.status.showMessage("正在确认本机中继服务…", 4000)
+        threading.Thread(target=self._server_check_worker, args=(port,),
+                         daemon=True, name="potsync-server-check").start()
+
+    def _server_check_worker(self, port: int) -> None:
         probe_ok, probe_err = self._local_relay_probe(port)
+        lan_ip = pick_lan_ip(port) if probe_ok else ""
+        self._sigServerChecked.emit(port, probe_ok, probe_err, lan_ip)
+
+    def _on_server_checked(self, port: int, probe_ok: bool, probe_err: str, lan_ip: str) -> None:
+        if self._op_cancelled() or self.embedded is None:
+            return
+        if getattr(self.embedded, "port", -1) != port:
+            return
         if not probe_ok:
             self._log(f"端口 {port} 被其它程序占用（{probe_err}），尝试下一个端口…")
             if self._try_ports:
@@ -721,6 +845,7 @@ class MainWindow(QMainWindow):
                 self.embedded = None
                 self._try_next_port()
                 return
+            self._end_op()
             ui_message.warn(self, "端口被其它程序占用",
                                 f"本机 127.0.0.1:{port} 上跑的是别的程序，"
                                 f"导致公网入口无法指向本程序。\n\n"
@@ -728,7 +853,6 @@ class MainWindow(QMainWindow):
             return
         self._host_port = port
         self._tunnel_notice_shown = False
-        lan_ip = pick_lan_ip(port)
         lan = f"{lan_ip}:{port}"
         self.editServer.setText(lan)
         if lan_ip != detect_lan_ip():
@@ -748,11 +872,13 @@ class MainWindow(QMainWindow):
 
     def _start_tunnel(self, local_port: int) -> None:
         self._stop_tunnel()
+        self._tunnel_epoch = getattr(self, "_tunnel_epoch", 0) + 1
+        epoch = self._tunnel_epoch
         self._public_ready_at = 0.0
         self.tunnel = TunnelManager(
-            on_ready=lambda ep: self._sigTunnelReady.emit(ep),
-            on_error=lambda e: self._sigTunnelFailed.emit(e),
-            on_status=lambda s: self._sigTunnelStatus.emit(s),
+            on_ready=lambda ep, e=epoch: e == self._tunnel_epoch and self._sigTunnelReady.emit(ep),
+            on_error=lambda err, e=epoch: e == self._tunnel_epoch and self._sigTunnelFailed.emit(err),
+            on_status=lambda s, e=epoch: e == self._tunnel_epoch and self._sigTunnelStatus.emit(s),
             # 失败后按 30/90/180 秒退避自动重试：朋友的网络一般几十秒就恢复，
             # 不用让用户盯着界面手动点「重试公网」。
             retry_delays=(30, 90, 180))
@@ -778,11 +904,13 @@ class MainWindow(QMainWindow):
         self._tunnel_state = "ready"
         self._tunnel_msg = ""
         self._public_ready_at = time.monotonic()
-        if getattr(ep, "unverified", False):
-            self._log(f"公网入口已建立但本机自测不通（{ep.provider}）："
-                      f"{ep.display}，可让异地好友直接试")
+        if getattr(ep, "external_verified", False):
+            self._log(f"公网入口已建立（外部节点确认可访问）（{ep.provider}）：{ep.display}")
+            self.status.showMessage("公网入口已建立：外部节点确认可以访问", 6000)
+        elif getattr(ep, "unverified", False):
+            self._log(f"公网入口已建立，但本机网络访问不到它（{ep.provider}）：{ep.display}")
             self.status.showMessage(
-                "公网入口已建立；本机网络访问不到该域名，已让好友试一下", 8000)
+                "公网入口已建立；本机网络访问不到它，异地好友可能可以加入", 8000)
         self.cfg["tunnel_provider"] = ep.provider
         save_config(self.cfg)
         self._log(f"公网入口已就绪（{ep.provider}）：{ep.display}")
@@ -800,65 +928,76 @@ class MainWindow(QMainWindow):
         self._public_ready_at = 0.0
         self._log(f"公网入口建立失败：{msg}")
         self.status.showMessage(
-            "公网入口未建立，本房间目前只能局域网加入（可点「重试公网」）", 8000)
+            "公网连接失败：当前只有同一个网络能加入，可点「重试公网」", 8000)
         self._update_reach()
-        # 每个房间只解释一次，避免反复弹窗；后台还会按 30/90/180 秒自动重试。
+        # 只记一次提示，不弹模态框打断操作；后台仍按 30/90/180 秒自动重试。
         if not getattr(self, "_tunnel_notice_shown", False):
             self._tunnel_notice_shown = True
-            ui_message.warn(
-                self, "公网入口没有建立，但房间已经开好了",
-                "当前网络把三种免费隧道（cloudflared / bore / pinggy）都拦住了，"
-                "这不是房间创建失败：同一个局域网里的好友现在就能加入。\n\n"
-                "异地好友怎么办，按难易顺序试：\n"
-                "1. 打开代理（或用手机热点）后点「重试公网」；\n"
-                "2. 两台电脑都装 Tailscale 之类的组网工具，把对方的组网 IP 填进"
-                "「服务器地址」，不用公网隧道；\n"
-                "3. 自己有云服务器的话，在上面跑 server/server.py，"
-                "把公网地址填进「服务器地址」。\n\n"
-                f"每种隧道失败的具体原因：\n{msg}\n\n"
-                "程序会在 30/90/180 秒后自动再试，也可以随时手动点「重试公网」。")
+            self._log("提示：打开代理（或换手机热点）后点「重试公网」；也可用 Tailscale 组网，"
+                      "或把自己的服务器地址填进「服务器地址」。")
 
     # ---------- 公网状态展示 / 重试 ----------
+
+    def _reach_text(self) -> tuple:
+        """返回 (state, 标题, 说明)。state: off / connecting / connected / unverified / failed。"""
+        if not self.chkHost.isChecked():
+            if self.net.connected and self.room_code:
+                return ("connected", "已连接", "已加入房间；公网入口由房主负责")
+            if self.room_code:
+                return ("connecting", "正在重新连接…", "")
+            return ("off", "未连接", "")
+        if not self.chkTunnel.isChecked():
+            return ("off", "公网未连接", "未开启内网穿透：同一个网络里的朋友可以加入；异地朋友需要先开启")
+        if self._tunnel_state == "starting":
+            return ("connecting", "正在连接公网…", "局域网已经可以加入；公网入口就绪后这里会自动更新")
+        if self._tunnel_state == "ready" and self.public_endpoint is not None:
+            ep = self.public_endpoint
+            url = ep.display
+            if getattr(ep, "external_verified", False):
+                return ("connected", "公网已连接（外部验证通过）",
+                        f"{url} · 本机直接访问不了它，但外部节点确认可以连通")
+            if getattr(ep, "unverified", False):
+                return ("unverified", "公网已连接，但本机无法验证",
+                        f"{url} · 这台电脑访问不到该地址，异地好友可能可以加入")
+            if not self._copy_link_ready():
+                return ("connected", "公网已连接", f"{url} · 正在确认稳定性…")
+            tail = "（约 60 分钟后会过期，届时会自动换新地址）" if ep.provider == "pinggy" else ""
+            return ("connected", "公网已连接", f"{url} · 本机已验证可以访问{tail}")
+        if self._tunnel_state == "failed":
+            return ("failed", "公网连接失败", "当前只有同一个网络能加入；可以点「重试公网」再试一次")
+        return ("off", "公网未连接", "")
 
     def _update_reach(self) -> None:
         self._update_copy_link()
         lab = getattr(self, "lblReach", None)
+        detail = getattr(self, "lblReachDetail", None)
         btn = getattr(self, "btnRetryTunnel", None)
         if lab is None:
             return
         host_mode = self.chkHost.isChecked()
-        if not host_mode:
-            lab.setText("")
+        if not host_mode and not self.room_code:
             lab.setVisible(False)
+            if detail is not None:
+                detail.setVisible(False)
             if btn is not None:
                 btn.setVisible(False)
             return
+        state, text, desc = self._reach_text()
         lab.setVisible(True)
-        if not self.chkTunnel.isChecked():
-            lab.setText("公网：未开启（同一网络可加入）")
-            retry = False
-        elif self._tunnel_state == "starting":
-            lab.setText("公网：正在建立…（同一网络可先用局域网地址加入）")
-            retry = False
-        elif self._tunnel_state == "ready" and self.public_endpoint is not None:
-            ep = self.public_endpoint
-            text = f"公网：{ep.display}"
-            if getattr(ep, "unverified", False):
-                text += "（本机网络测不通，异地可试；也可点「重试公网」）"
-            elif not self._copy_link_ready():
-                text += "（正在确认稳定性…）"
-            elif ep.provider == "pinggy":
-                text += "（约 60 分钟后过期，需重建）"
-            lab.setText(text)
-            retry = True
-        elif self._tunnel_state == "failed":
-            lab.setText("公网：建立失败，当前仅局域网可加入")
-            retry = True
-        else:
-            lab.setText("公网：未建立")
-            retry = True
+        lab.setText(text)
+        if lab.property("reach") != state:
+            lab.setProperty("reach", state)
+            style = lab.style()
+            style.unpolish(lab)
+            style.polish(lab)
+        if detail is not None:
+            detail.setText(desc)
+            detail.setVisible(bool(desc))
         if btn is not None:
-            btn.setVisible(retry)
+            btn.setText("重新连接")
+            show_retry = bool(host_mode and self.chkTunnel.isChecked()
+                              and state in ("failed", "unverified", "off"))
+            btn.setVisible(show_retry)
 
     def _copy_link_ready(self) -> bool:
         """公网入口是否已稳定到可以对外分享。
@@ -923,23 +1062,36 @@ class MainWindow(QMainWindow):
         self._start_tunnel(self._host_port or DEFAULT_PORT)
 
     def _stop_tunnel(self) -> None:
-        if self.tunnel is not None:
-            self.tunnel.stop()
-            self.tunnel = None
+        self._tunnel_epoch = getattr(self, "_tunnel_epoch", 0) + 1
+        tunnel, self.tunnel = self.tunnel, None
         self.public_endpoint = None
         self._public_ready_at = 0.0
         if getattr(self, "_tunnel_state", "off") == "ready":
             self._tunnel_state = "off"
+        if tunnel is not None:
+            # stop() 要结束子进程并等看护线程退出（最坏可达 2 秒），放后台线程做。
+            threading.Thread(target=tunnel.stop, daemon=True,
+                             name="potsync-stop-tunnel").start()
         self.btnCreate.setEnabled(True)
         self._update_reach()
 
-    def _stop_embedded(self) -> None:
-        if self.embedded is not None:
-            self.embedded.stop()
-            self.embedded.wait_stopped(2)
-            self.embedded = None
+    def _stop_embedded(self, wait: bool = True) -> None:
+        embedded, self.embedded = self.embedded, None
+        if embedded is None:
+            return
+        try:
+            embedded.stop()
+        except Exception:  # noqa: BLE001
+            return
+        if wait:
+            embedded.wait_stopped(2)
+        else:
+            threading.Thread(target=embedded.wait_stopped, args=(2,),
+                             daemon=True, name="potsync-embedded-stop").start()
 
     def _join_from_input(self) -> None:
+        if self._op is not None:
+            return
         text = self.editJoin.text()
         host, port, code = parse_invite(text)
         if not code:
@@ -947,9 +1099,13 @@ class MainWindow(QMainWindow):
             return
         if host:
             self.editServer.setText(f"{host}:{port or 8765}")
+        self._persist()
+        self._begin_op("join")
         self._ensure_connected(("join", code))
 
     def _join_from_clipboard(self) -> None:
+        if self._op is not None:
+            return
         text = QGuiApplication.clipboard().text()
         host, port, code = parse_invite(text or "")
         if not code:
@@ -960,20 +1116,27 @@ class MainWindow(QMainWindow):
             self.editServer.setText(f"{host}:{port or 8765}")
         self.editJoin.setText(code)
         self._log(f"已从剪贴板读取邀请链接，加入房间 {code}")
+        self._persist()
+        self._begin_op("join")
         self._ensure_connected(("join", code))
 
     def _leave_room(self) -> None:
         self._tunnel_notice_shown = False
+        if self._op is not None:
+            self._op_cancel.set()
+            self._end_op()
+            self._pending = None
+            self._try_ports = []
         self._stop_tunnel()
         self.net.leave_room()
-        # 关键：这里必须彻底断开并结束重连循环，否则退出房间后网络线程还会
-        # 一直按退避重连，界面永远停在「重连中」，也没法再建新房。
-        self.net.disconnect()
+        # 断开在后台线程完成（最多 join 1.5s）；置位后网络线程不会再重连。
+        self._disconnect_net_async()
         self.engine.leave_room()
         self.room_code = ""
         self._update_reach()
         self._go_home()
         self._set_badge("未连接", "bad")
+        self._set_conn("bad", "● 未连接")
         self._log("已离开房间")
 
     # ================= 邀请链接 =================
@@ -1014,6 +1177,7 @@ class MainWindow(QMainWindow):
             self._log("已重新连上服务器，正在恢复房间…")
         else:
             self.status.showMessage("已连接服务器", 2000)
+        self._update_reach()
         if self._pending:
             pending, self._pending = self._pending, None
             self._do_pending(pending)
@@ -1023,6 +1187,7 @@ class MainWindow(QMainWindow):
         self._set_conn("warn", "● 重连中…")
         self._set_badge("重连中", "warn")
         self.lblRtt.setText("")
+        self._update_reach()
         if self.stack.currentIndex() == 1:
             self._log(f"⚠ 连接中断（{reason}），正在自动重连；房间与播放器状态都保留")
             self.status.showMessage("连接中断，正在自动重连…", 8000)
@@ -1033,6 +1198,8 @@ class MainWindow(QMainWindow):
         """连接线程彻底结束（主动关闭或已无法恢复）时的兜底。"""
         if self._closing:
             return
+        if self._op is not None:
+            self._end_op()
         self._set_conn("bad", "● 未连接")
         self._set_badge("未连接", "bad")
         self.lblRtt.setText("")
@@ -1041,6 +1208,7 @@ class MainWindow(QMainWindow):
             self.room_code = ""
             self._go_home()
             self.status.showMessage("与服务器断开，已退出房间", 4000)
+        self._update_reach()
 
     def _on_room_resumed(self, room: str, state: Optional[dict], members: list) -> None:
         """重连后服务器原地恢复了成员身份（房间还在、宽限期内）。"""
@@ -1066,6 +1234,8 @@ class MainWindow(QMainWindow):
             self.status.showMessage(f"房间已不存在（{message}），请重新创建或加入", 6000)
 
     def _on_error(self, message: str) -> None:
+        if self._op is not None:
+            self._end_op()
         self._log(f"⚠ {message}")
         self.status.showMessage(message, 4000)
 
@@ -1080,6 +1250,8 @@ class MainWindow(QMainWindow):
         self._log(f"已加入房间 {room}")
 
     def _enter_room(self, room: str, state: Optional[dict], members: list) -> None:
+        if self._op is not None:
+            self._end_op()
         self.room_code = room
         self.lblRoomCode.setText(room)
         self._update_reach()
@@ -1188,15 +1360,18 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._closing = True
         self._persist()
-        self.net.leave_room()
+        try:
+            self.net.leave_room()
+        except Exception:  # noqa: BLE001
+            pass
         self.net.shutdown()
-        self._stop_tunnel()
+        tunnel = self.tunnel
+        self.tunnel = None
+        if tunnel is not None:
+            try:
+                tunnel.stop()
+            except Exception:  # noqa: BLE001
+                pass
         self._stop_embedded()
         super().closeEvent(event)
 
-
-if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    w = MainWindow()
-    w.show()
-    sys.exit(app.exec_())

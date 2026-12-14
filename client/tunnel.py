@@ -24,17 +24,20 @@ TunnelManager 在独立线程中管理下载、启动、输出解析与进程回
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
 import queue
 import re
+import select
 import shutil
 import socket
 import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -51,8 +54,8 @@ HEALTH_TTL_S = 30 * 60.0
 STARTUP_TIMEOUT = 35          # 等待隧道给出公网地址的最长秒数（单次尝试）
 PUBLIC_ENDPOINT_TIMEOUT = 120  # 实测新域名 DNS 可能超过 60 秒才生效
 RACE_STARTUP_S = 18.0         # 竞速时每种方式最多等多久拿到地址
-RACE_VERIFY_S = 14.0          # 竞速时拿到地址后最多校验多久
-RACE_TOTAL_S = 36.0
+RACE_VERIFY_S = 22.0          # 竞速时拿到地址后最多校验多久（含外部验证 8 秒）
+RACE_TOTAL_S = 42.0
 RACE_HTTPS_GRACE = 3.0           # TCP 兜底前等 HTTPS 入口的时间上限
 RACE_HTTPS_GRACE_PENDING = 6.0   # 已拿到 HTTPS 地址、正在校验时的宽限
 REBUILD_LIMIT = 4               # 看护线程自动重建次数上限，超过就停手等用户点重试
@@ -64,6 +67,228 @@ BORE_URL = ("https://github.com/ekzhang/bore/releases/download/"
 
 TRYCF_RE = re.compile(r"https://([a-z0-9-]+\.trycloudflare\.com)")
 BORE_RE = re.compile(r"([a-z0-9.-]*bore\.pub):(\d+)")
+
+# 系统代理（system proxy 类软件，如 CMYNetwork）适配开关；
+# 测试或其他调用方可以整体关掉，回退到纯直连逻辑。
+PROXY_ENABLED = True
+EXTERNAL_VERIFY_ENABLED = True
+EXTERNAL_VERIFY_URL = "https://api.allorigins.win/get?url={q}"
+
+
+def system_proxy_url() -> str:
+    """读取系统代理并归一化成 http://host:port；没有或仅 SOCKS 返回 ""。
+
+    Windows 上 urllib.request.getproxies() 读的是 Internet Settings
+    （ProxyEnable / ProxyServer），正好是 "系统代理" 模式写入的位置。
+    """
+    try:
+        proxies = urllib.request.getproxies()
+    except Exception:
+        return ""
+    if not isinstance(proxies, dict):
+        return ""
+    for key in ("https", "http", "all"):
+        proxy = str(proxies.get(key) or "").strip()
+        if not proxy:
+            continue
+        if "://" not in proxy:
+            proxy = "http://" + proxy
+        scheme = proxy.split("://", 1)[0].lower()
+        if scheme.startswith("socks"):
+            return ""                     # ProxyBridge 只支持 HTTP CONNECT
+        if scheme in ("http", "https"):
+            return proxy.rstrip("/")
+    return ""
+
+
+def _with_proxy_env(env: dict, proxy: str) -> dict:
+    """复制一份环境变量并写入代理设置（Go 写的 cloudflared 认这些变量）。"""
+    out = dict(env or {})
+    if not proxy:
+        return out
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                "http_proxy", "https_proxy", "all_proxy"):
+        out[key] = proxy
+    items = []
+    for key in ("NO_PROXY", "no_proxy"):
+        for part in str(out.get(key) or "").split(","):
+            part = part.strip()
+            if part and part not in items:
+                items.append(part)
+    # 本机内嵌中继必须直连，别被自己的代理绕一圈
+    for host in ("localhost", "127.0.0.1", "::1"):
+        if host not in items:
+            items.append(host)
+    joined = ",".join(items)
+    out["NO_PROXY"] = joined
+    out["no_proxy"] = joined
+    return out
+
+
+class ProxyBridge:
+    """本机监听端口 → HTTP 代理 CONNECT → 固定目标 host:port。
+
+    bore / pinggy 的子进程只认直连地址，不会读系统代理设置；让它们连
+    127.0.0.1:<bridge_port>，由这里通过代理隧道转发到服务商。
+    """
+
+    def __init__(self, target_host: str, target_port: int, proxy: str) -> None:
+        self.target_host = target_host
+        self.target_port = int(target_port)
+        self.proxy = (proxy or "").strip()
+        self.provider_name = ""
+        self._sock: Optional[socket.socket] = None
+        self._thread: Optional[threading.Thread] = None
+        self._port = 0
+        self._stop_evt = threading.Event()
+        self._lock = threading.Lock()
+        self._conns: set = set()
+
+    def start(self) -> int:
+        """开始监听并返回本机端口；没有代理时什么也不做，返回 0。"""
+        if not self.proxy:
+            return 0
+        if self._sock is not None:
+            return self._port
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(16)
+            srv.settimeout(0.5)
+        except OSError:
+            srv.close()
+            raise
+        self._sock = srv
+        self._port = srv.getsockname()[1]
+        self._stop_evt.clear()
+        self._thread = threading.Thread(
+            target=self._accept_loop, name="potsync-proxy-bridge", daemon=True)
+        self._thread.start()
+        return self._port
+
+    def stop(self) -> None:
+        """关闭监听与所有转发中的连接；可重复调用。"""
+        self._stop_evt.set()
+        srv, self._sock = self._sock, None
+        if srv is not None:
+            try:
+                srv.close()
+            except OSError:
+                pass
+        with self._lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for sock in conns:
+            self._close_socket(sock)
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=0.8)
+        self._thread = None
+        self._port = 0
+
+    def _accept_loop(self) -> None:
+        while not self._stop_evt.is_set():
+            srv = self._sock
+            if srv is None:
+                return
+            try:
+                client, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            threading.Thread(
+                target=self._handle, args=(client,),
+                name="potsync-proxy-bridge-conn", daemon=True).start()
+
+    def _handle(self, client: socket.socket) -> None:
+        upstream: Optional[socket.socket] = None
+        with self._lock:
+            self._conns.add(client)
+        try:
+            if self._stop_evt.is_set():
+                return
+            upstream, rest = self._open_tunnel()
+            with self._lock:
+                self._conns.add(upstream)
+            if rest:
+                client.sendall(rest)
+            self._pump(client, upstream)
+        except Exception as exc:
+            log.debug("代理桥接连接失败: %s", exc)
+        finally:
+            for sock in (client, upstream):
+                if sock is None:
+                    continue
+                with self._lock:
+                    self._conns.discard(sock)
+                self._close_socket(sock)
+
+    def _open_tunnel(self) -> tuple:
+        parsed = urllib.parse.urlsplit(
+            self.proxy if "://" in self.proxy else "http://" + self.proxy)
+        proxy_host = parsed.hostname or ""
+        proxy_port = parsed.port or (
+            443 if parsed.scheme.lower() == "https" else 80)
+        upstream = socket.create_connection((proxy_host, proxy_port), timeout=10)
+        try:
+            target = f"{self.target_host}:{self.target_port}"
+            lines = [f"CONNECT {target} HTTP/1.1", f"Host: {target}"]
+            if parsed.username is not None:
+                user = urllib.parse.unquote(parsed.username)
+                password = urllib.parse.unquote(parsed.password or "")
+                token = base64.b64encode(
+                    f"{user}:{password}".encode("utf-8")).decode("ascii")
+                lines.append(f"Proxy-Authorization: Basic {token}")
+            upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("utf-8"))
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 65536:
+                chunk = upstream.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            head, sep, rest = buf.partition(b"\r\n\r\n")
+            status = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+            parts = status.split()
+            if not sep or len(parts) < 2 or parts[1] != "200":
+                raise OSError(f"代理 CONNECT 失败：{status or '无响应'}")
+            upstream.settimeout(None)
+            return upstream, rest
+        except Exception:
+            self._close_socket(upstream)
+            raise
+
+    def _pump(self, client: socket.socket, upstream: socket.socket) -> None:
+        socks = [client, upstream]
+        while not self._stop_evt.is_set():
+            try:
+                readable, _, _ = select.select(socks, [], [], 0.5)
+            except (OSError, ValueError):
+                return
+            for src in readable:
+                dst = upstream if src is client else client
+                try:
+                    data = src.recv(65536)
+                except OSError:
+                    return
+                if not data:
+                    return
+                try:
+                    dst.sendall(data)
+                except OSError:
+                    return
+
+    @staticmethod
+    def _close_socket(sock: socket.socket) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 def _load_health() -> dict:
@@ -93,7 +318,8 @@ class PublicEndpoint:
     """隧道公网入口。host/port 供客户端连接；display 供展示与复制。"""
 
     def __init__(self, host: str, port: int, provider: str,
-                 kind: str = "") -> None:
+                 kind: str = "", unverified: bool = False,
+                 external_verified: bool = False) -> None:
         self.host = host
         self.port = port
         self.provider = provider
@@ -101,7 +327,9 @@ class PublicEndpoint:
                              else "tcp")
         # 地址已分配、但本机网络访问不到该域名（被墙）时为 True：
         # 入口大概率对异地的朋友可用，只是本机测不出来。
-        self.unverified = False
+        self.unverified = unverified
+        # 本机直连/代理都失败，但经第三方从公网确认返回 PotSync 中继。
+        self.external_verified = external_verified
 
     @property
     def display(self) -> str:
@@ -163,7 +391,8 @@ class TunnelProvider:
     def download(self, exe: Path, status: Callable[[str], None]) -> None:
         raise NotImplementedError
 
-    def command(self, exe: Path, local_port: int) -> list:
+    def command(self, exe: Path, local_port: int,
+                bridge_port: Optional[int] = None) -> list:
         raise NotImplementedError
 
     def parse_line(self, line: str) -> Optional[PublicEndpoint]:
@@ -187,7 +416,8 @@ class CloudflaredProvider(TunnelProvider):
         _download_file(CLOUDFLARED_URL, exe.with_suffix(".tmp"), status)
         exe.with_suffix(".tmp").replace(exe)
 
-    def command(self, exe: Path, local_port: int) -> list:
+    def command(self, exe: Path, local_port: int,
+                bridge_port: Optional[int] = None) -> list:
         # --protocol http2：强制走 TCP 7844，规避 UDP/QUIC 被网络阻断的情况
         return [str(exe), "tunnel", "--url", f"http://127.0.0.1:{local_port}",
                 "--protocol", "http2", "--no-autoupdate"]
@@ -208,6 +438,7 @@ class BoreProvider(TunnelProvider):
     name = "bore"
     control = ("bore.pub", 7835)
     kind = "tcp"
+    bridge_target = ("bore.pub", 7835)
 
     def binary(self) -> Path:
         return BIN_DIR / "bore.exe"
@@ -225,7 +456,12 @@ class BoreProvider(TunnelProvider):
                 raise RuntimeError("bore 压缩包中未找到 bore.exe")
         tmp_zip.unlink(missing_ok=True)
 
-    def command(self, exe: Path, local_port: int) -> list:
+    def command(self, exe: Path, local_port: int,
+                bridge_port: Optional[int] = None) -> list:
+        if bridge_port:
+            # 经 ProxyBridge 连 bore.pub:7835；输出的公网地址仍是 bore.pub:<port>
+            return [str(exe), "local", str(local_port),
+                    "--to", f"127.0.0.1:{int(bridge_port)}"]
         return [str(exe), "local", str(local_port), "--to", "bore.pub"]
 
     def parse_line(self, line: str) -> Optional[PublicEndpoint]:
@@ -249,6 +485,7 @@ class PinggyProvider(TunnelProvider):
     name = "pinggy"
     control = ("a.pinggy.io", 443)
     kind = "https"
+    bridge_target = ("a.pinggy.io", 443)
     PINGGY_RE = re.compile(
         r"https://([a-z0-9-]+\.(?:run\.pinggy-free\.link|free\.pinggy\.net))")
     ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -289,9 +526,10 @@ class PinggyProvider(TunnelProvider):
             detail = (proc.stderr or proc.stdout or "").strip()
             raise RuntimeError(f"生成隧道密钥失败：{detail or proc.returncode}")
 
-    def command(self, exe: Path, local_port: int) -> list:
-        return [
-            str(exe), "-T", "-p", "443",
+    def command(self, exe: Path, local_port: int,
+                bridge_port: Optional[int] = None) -> list:
+        cmd = [
+            str(exe), "-T", "-p", str(int(bridge_port)) if bridge_port else "443",
             "-i", str(self.key_path()),
             "-o", "StrictHostKeyChecking=no",
             "-o", "LogLevel=ERROR",
@@ -299,9 +537,13 @@ class PinggyProvider(TunnelProvider):
             "-o", "BatchMode=yes",
             "-o", "ServerAliveInterval=20",
             "-o", "ServerAliveCountMax=3",
-            "-R", f"0:localhost:{local_port}",
-            "a.pinggy.io",
         ]
+        if bridge_port:
+            # 实际连本机 ProxyBridge；主机名别名保持 a.pinggy.io 的主机密钥语义
+            cmd += ["-o", "HostName=127.0.0.1",
+                    "-o", "HostKeyAlias=a.pinggy.io"]
+        cmd += ["-R", f"0:localhost:{local_port}", "a.pinggy.io"]
+        return cmd
 
     def parse_line(self, line: str) -> Optional[PublicEndpoint]:
         clean = self.ANSI_RE.sub("", line)
@@ -329,7 +571,8 @@ def _download_file(url: str, dst: Path,
     netdl.fetch(url, dst, status=status, expected_min=expected_min)
 
 
-def _ws_probe(host: str, port, kind: str, timeout: float = 6.0):
+def _ws_probe(host: str, port, kind: str, timeout: float = 6.0,
+              proxy: Optional[str] = None):
     """用 WebSocket 协议探测公网入口是不是 PotSync 中继。
 
     比「HTTP 正文里有没有 PotSync」可靠得多：别人的网页也能返回 200，
@@ -343,10 +586,13 @@ def _ws_probe(host: str, port, kind: str, timeout: float = 6.0):
         uri = f"wss://{host}/"
     else:
         uri = f"ws://{host}:{port}/"
+    kwargs = dict(open_timeout=timeout, close_timeout=1,
+                  max_size=65536,
+                  additional_headers={"User-Agent": "PotSync/1.0"})
+    if proxy is not None:
+        kwargs["proxy"] = proxy
     try:
-        with ws_connect(uri, open_timeout=timeout, close_timeout=1,
-                        max_size=65536,
-                        additional_headers={"User-Agent": "PotSync/1.0"}) as ws:
+        with ws_connect(uri, **kwargs) as ws:
             ws.send(json.dumps({"type": "ping", "t": int(time.time() * 1000)}))
             reply = json.loads(ws.recv(timeout=timeout))
     except Exception as exc:
@@ -356,13 +602,15 @@ def _ws_probe(host: str, port, kind: str, timeout: float = 6.0):
     return False, f"公网响应的协议不匹配（{str(reply)[:60]}）"
 
 
-def _ws_probe_bounded(host: str, port, kind: str, timeout: float):
+def _ws_probe_bounded(host: str, port, kind: str, timeout: float,
+                      proxy: Optional[str] = None):
     """在独立线程里跑 _ws_probe，保证 DNS/握手卡住时也不会超出预算。"""
     box = {}
 
     def work():
         try:
-            box["r"] = _ws_probe(host, port, kind, timeout=timeout)
+            box["r"] = _ws_probe(host, port, kind, timeout=timeout,
+                                 proxy=proxy)
         except Exception as exc:
             box["r"] = (False, f"{type(exc).__name__}: {exc}")
 
@@ -372,6 +620,35 @@ def _ws_probe_bounded(host: str, port, kind: str, timeout: float):
     if t.is_alive():
         return False, "公网探测超时（网络无响应）"
     return box.get("r", (False, "公网探测未返回结果"))
+
+
+def _external_verify(endpoint: PublicEndpoint, timeout: float = 8.0) -> bool:
+    """从公网第三方抓取服务访问入口，确认它返回的是 PotSync 中继。
+
+    用于「本机网络连不上（DNS/TLS 被拦）但公网可达」的场景：
+    只要抓取结果正文里含 PotSync 标记，就认为隧道确实已经可用。
+    """
+    if not EXTERNAL_VERIFY_ENABLED or getattr(endpoint, "kind", "") != "https":
+        return False
+    url = EXTERNAL_VERIFY_URL.format(
+        q=urllib.parse.quote("https://%s/" % endpoint.host, safe=""))
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "PotSync/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(262144)
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "replace")
+        data = json.loads(raw)
+    except Exception as exc:
+        log.info("%s 外部校验失败: %s: %s", endpoint.host,
+                 type(exc).__name__, exc)
+        return False
+    contents = data.get("contents") if isinstance(data, dict) else None
+    if isinstance(contents, str) and "PotSync" in contents:
+        endpoint.external_verified = True
+        return True
+    log.info("%s 外部校验未发现 PotSync 标记", endpoint.host)
+    return False
 
 
 class TunnelManager:
@@ -395,6 +672,9 @@ class TunnelManager:
         self._proc: Optional[subprocess.Popen] = None
         self._winner_proc: Optional[subprocess.Popen] = None
         self._last_errors = ""
+        self._verification_error = ""
+        # bore / pinggy 经系统代理时使用的本机 ProxyBridge 列表
+        self._bridges: list = []
 
         self._local_port = 0
         self._preferred: Optional[str] = None
@@ -456,6 +736,7 @@ class TunnelManager:
         self._proc = None
         self._winner_proc = None
         self.endpoint = None
+        self._stop_bridges(None)
         watcher = self._watch_thread
         if watcher is not None and watcher is not threading.current_thread():
             watcher.join(0.8)
@@ -522,6 +803,10 @@ class TunnelManager:
             with socket.create_connection((host, int(port)), timeout=timeout):
                 return True, ""
         except OSError as exc:
+            # 系统代理模式下，本机直连不通不代表子进程走代理也连不上；
+            # 不在这里拦掉，交给隧道进程自己试。
+            if PROXY_ENABLED and system_proxy_url():
+                return True, ""
             return False, f"{host}:{port} 连不上（{type(exc).__name__}，多半是网络拦截）"
 
     def _providers_for(self, preferred: Optional[str]) -> list:
@@ -754,6 +1039,7 @@ class TunnelManager:
             self._terminate_process(proc)
         if self._proc is proc:
             self._proc = None
+        self._drop_bridges(name)
 
     def _cleanup_losers(self, keep: Optional[str]) -> None:
         for name, proc in list(self._live.items()):
@@ -761,6 +1047,30 @@ class TunnelManager:
                 continue
             self._terminate_process(proc)
             self._live.pop(name, None)
+        self._stop_bridges(keep)
+
+    def _stop_bridge(self, bridge: Optional[ProxyBridge]) -> None:
+        if bridge is None:
+            return
+        try:
+            bridge.stop()
+        finally:
+            try:
+                self._bridges.remove(bridge)
+            except ValueError:
+                pass
+
+    def _stop_bridges(self, keep: Optional[str] = None) -> None:
+        """停掉所有不属于 keep 的代理桥；keep=None 表示全部停掉。"""
+        for bridge in list(self._bridges):
+            if keep is not None and getattr(bridge, "provider_name", "") == keep:
+                continue
+            self._stop_bridge(bridge)
+
+    def _drop_bridges(self, name: str) -> None:
+        for bridge in list(self._bridges):
+            if getattr(bridge, "provider_name", "") == name:
+                self._stop_bridge(bridge)
 
     @staticmethod
     def _open_public_url(req, timeout: int, direct: bool):
@@ -773,7 +1083,7 @@ class TunnelManager:
     def _verify_endpoint(self, endpoint: PublicEndpoint,
                          timeout: Optional[float] = None,
                          proc: Optional[subprocess.Popen] = None) -> bool:
-        """注册完成后验证公网入口；直连与系统代理任一可用即可。"""
+        """注册完成后验证公网入口；直连、系统代理、外部验证任一可用即可。"""
         self._on_status("隧道连接已就绪，验证公网入口…")
         started = time.monotonic()
         budget = PUBLIC_ENDPOINT_TIMEOUT if timeout is None else timeout
@@ -782,6 +1092,25 @@ class TunnelManager:
         next_progress = started + 10
         attempt = 0
         hard_fail = 0
+        external_tried = False
+        external_reserve = 8.0
+        can_external = bool(EXTERNAL_VERIFY_ENABLED) and \
+            getattr(endpoint, "kind", "") == "https"
+
+        def try_external() -> bool:
+            nonlocal external_tried
+            if external_tried or not can_external or self._stopped.is_set():
+                return False
+            external_tried = True
+            self._on_status("本机无法直连入口，正在经公网第三方验证…")
+            ext_timeout = max(1.0, min(external_reserve,
+                                       deadline - time.monotonic()))
+            if _external_verify(endpoint, timeout=ext_timeout):
+                log.info("%s 公网校验通过（外部验证），用时 %.1f 秒",
+                         endpoint.host, time.monotonic() - started)
+                return True
+            return False
+
         while time.monotonic() < deadline and not self._stopped.is_set():
             alive_check = proc if proc is not None else self._proc
             if alive_check is not None and alive_check.poll() is not None:
@@ -802,9 +1131,27 @@ class TunnelManager:
                 return True
             if ws_err:
                 last_error = ws_err
+            # 直连探测失败后，显式经系统代理再走一次 WebSocket 握手
+            proxy = system_proxy_url() if PROXY_ENABLED else ""
+            if proxy and not self._stopped.is_set():
+                proxy_budget = max(0.4, min(4.0, deadline - time.monotonic()))
+                p_ok, p_err = _ws_probe_bounded(
+                    endpoint.host, endpoint.port,
+                    getattr(endpoint, "kind", "") or endpoint.provider,
+                    timeout=proxy_budget, proxy=proxy)
+                if p_ok:
+                    elapsed = time.monotonic() - started
+                    log.info("%s 公网校验通过（WebSocket 握手·系统代理），"
+                             "用时 %.1f 秒", endpoint.host, elapsed)
+                    return True
+                if p_err:
+                    last_error = f"系统代理: {p_err}"
             if getattr(endpoint, "kind", "") == "https" or endpoint.provider == "cloudflared":
                 route_errors = []
-                for route, direct in (("直连", True), ("系统代理", False)):
+                routes = [("直连", True)]
+                if PROXY_ENABLED:
+                    routes.append(("系统代理", False))
+                for route, direct in routes:
                     try:
                         req = urllib.request.Request(
                             f"https://{endpoint.host}/",
@@ -822,19 +1169,25 @@ class TunnelManager:
                         route_errors.append(f"{route}: {type(exc).__name__}: {exc}")
                 last_error = "；".join(route_errors)
                 blob = last_error.lower()
+                hard = False
                 if "getaddrinfo" in blob or "name or service not known" in blob:
                     hard_fail += 1
                     if hard_fail >= 2:
                         self._verification_error = "域名无法解析（该服务可能被网络拦截）"
-                        log.warning("%s 域名解析失败，放弃该方式", endpoint.host)
-                        return False
+                        hard = True
                 elif ("remotedisconnected" in blob or "ssl" in blob
                       or "connection reset" in blob or "handshake" in blob):
                     hard_fail += 1
                     if hard_fail >= 2:
                         self._verification_error = "TLS 连接被中断（该服务可能被网络拦截）"
-                        log.warning("%s TLS 握手被中断，放弃该方式", endpoint.host)
-                        return False
+                        hard = True
+                if hard:
+                    # 旧逻辑到这里就直接放弃：先给外部验证一次机会再收工
+                    if try_external():
+                        return True
+                    log.warning("%s 本机直连与外部验证均失败，放弃该方式",
+                                endpoint.host)
+                    return False
             else:
                 try:
                     import socket as _sock
@@ -857,12 +1210,21 @@ class TunnelManager:
                     last_error = f"{type(exc).__name__}: {exc}"
             log.debug("公网校验第 %d 次失败: %s", attempt, last_error)
             now = time.monotonic()
+            # 外部验证约需 8 秒：临近截止前先让出这段时间，失败后可继续本机重试
+            if (can_external and not external_tried
+                    and now >= deadline - external_reserve):
+                if try_external():
+                    return True
+            now = time.monotonic()
             if now >= next_progress:
                 self._on_status(
                     f"等待公网地址生效… 已等待 {int(now - started)} 秒；"
                     f"最近结果：{last_error}")
                 next_progress = now + 10
             self._stopped.wait(min(2, max(0, deadline - now)))
+        if can_external and not external_tried and not self._stopped.is_set():
+            if try_external():
+                return True
         self._verification_error = last_error
         if not self._stopped.is_set():
             log.warning("%s 公网校验超时: %s", endpoint.host, last_error)
@@ -874,11 +1236,42 @@ class TunnelManager:
         exe = provider.ensure_binary(self._on_status)
         if self._stopped.is_set():
             return None
-        proc = subprocess.Popen(
-            provider.command(exe, local_port),
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace", bufsize=1,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        # 系统代理模式下：子进程加代理环境变量；bore / pinggy 不认代理，
+        # 另起一个本机 ProxyBridge 并经它连服务商（--to / -p 指向桥端口）。
+        proxy = system_proxy_url() if PROXY_ENABLED else ""
+        bridge: Optional[ProxyBridge] = None
+        env = None
+        try:
+            if proxy:
+                target = getattr(provider, "bridge_target", None)
+                bridge_port = 0
+                if target:
+                    # 同一 provider 重建时可能留着上一轮的桥，先收掉
+                    self._drop_bridges(provider.name)
+                    bridge = ProxyBridge(target[0], int(target[1]), proxy)
+                    bridge.provider_name = provider.name
+                    bridge_port = bridge.start()
+                    if bridge_port:
+                        self._bridges.append(bridge)
+                    else:
+                        bridge = None
+                env = _with_proxy_env(os.environ.copy(), proxy)
+                if bridge is not None:
+                    command = provider.command(exe, local_port,
+                                               bridge_port=bridge_port)
+                else:
+                    command = provider.command(exe, local_port)
+            else:
+                command = provider.command(exe, local_port)
+            proc = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
+                env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:
+            self._stop_bridge(bridge)
+            raise
         self._live[provider.name] = proc
         self._proc = proc
         budget = STARTUP_TIMEOUT if startup_budget is None else startup_budget
@@ -931,6 +1324,7 @@ class TunnelManager:
         finally:
             if endpoint is None:
                 self._terminate_process(proc)
+                self._stop_bridge(bridge)
                 if self._live.get(provider.name) is proc:
                     self._live.pop(provider.name, None)
                 if self._proc is proc:

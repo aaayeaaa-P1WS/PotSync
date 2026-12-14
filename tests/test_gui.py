@@ -178,6 +178,8 @@ def main() -> int:
     app.processEvents()
     assert w.editJoin.text() == "AB12CD"
     print("PASS  从剪贴板读取链接并加入（自动填充 + 触发加入）")
+    w._cancel_op()  # 结束上一步的加入操作（2.6.0 起加入是可取消的前台操作），避免占用后续建房场景
+    app.processEvents()
 
     # 主机模式：勾选后自动填本机 IP
     w.chkHost.setChecked(True)
@@ -221,6 +223,94 @@ def main() -> int:
     clip = QGuiApplication.clipboard().text()
     assert clip == f"potsync://demo.trycloudflare.com:443/{code}", clip
     print(f"PASS  公网稳定后复制公网链接 -> {clip}")
+
+    # ---------- 2.6.0: 公网状态五态（未连接/连接中/已连接/已连接但本机无法验证/失败）----------
+    w._tunnel_state = "starting"
+    w.public_endpoint = None
+    w._update_reach()
+    assert w.lblReach.text() == "正在连接公网…", w.lblReach.text()
+    assert w.lblReach.property("reach") == "connecting"
+    assert w.btnRetryTunnel.isHidden(), "连接中不显示重试按钮"
+    assert "局域网已经可以加入" in w.lblReachDetail.text()
+
+    w._tunnel_state = "failed"
+    w._tunnel_msg = "模拟失败"
+    w.public_endpoint = None
+    w._update_reach()
+    assert w.lblReach.text() == "公网连接失败"
+    assert w.lblReach.property("reach") == "failed"
+    assert not w.btnRetryTunnel.isHidden(), "失败时才出现重试按钮"
+    assert w.btnRetryTunnel.text() == "重新连接"
+    assert "同一个网络" in w.lblReachDetail.text()
+    print("PASS  公网状态：连接中 / 失败 的文案与重试按钮")
+
+    ep = PublicEndpoint("abc.bore.pub", 12345, "bore")
+    ep.unverified = True
+    w.public_endpoint = ep
+    w._tunnel_state = "ready"
+    w._public_ready_at = time.monotonic() - 10
+    w._update_reach()
+    assert w.lblReach.property("reach") == "unverified", w.lblReach.property("reach")
+    assert "本机无法验证" in w.lblReach.text()
+    assert "外部节点确认" not in w.lblReach.text()
+    assert "本机已验证" not in w.lblReachDetail.text()
+    assert not w.btnRetryTunnel.isHidden(), "无法验证时也给出重试入口"
+
+    ep.external_verified = True
+    w._update_reach()
+    assert w.lblReach.property("reach") == "connected"
+    assert "外部验证通过" in w.lblReach.text()
+    print("PASS  公网状态：已连接但本机无法验证 / 外部验证通过")
+
+    w.chkTunnel.setChecked(False)
+    w._update_reach()
+    assert w.lblReach.text() == "公网未连接"
+    assert w.lblReach.property("reach") == "off"
+    print("PASS  公网状态：未开启内网穿透时显示未连接")
+
+    # 非主机 / 加入方：未连接与已连接
+    w.chkHost.setChecked(False)
+    w.room_code = ""
+    w._update_reach()
+    assert w.lblReach.isHidden(), "加入方还没房间时不显示公网状态"
+    w.room_code = "AB12CD"
+    w.net._ws = None  # 模拟未连接
+    w._update_reach()
+    assert w.lblReach.property("reach") == "connecting"
+    w.net._ws = object()
+    w._update_reach()
+    assert w.lblReach.property("reach") == "connected"
+    assert "房主" in w.lblReachDetail.text()
+    w.net._ws = None
+    print("PASS  公网状态：加入方未连接 / 已连接文案")
+
+    # ---------- 2.6.0: 操作可取消、取消后界面立刻可用 ----------
+    w.chkHost.setChecked(True)
+    w.chkTunnel.setChecked(False)
+    w._begin_op("create")
+    assert w._op == "create" and not w.btnCreate.isEnabled()
+    assert not w.opBar.isHidden() and "正在创建房间" in w.lblOp.text()
+    t0 = time.monotonic()
+    w._cancel_op()
+    assert time.monotonic() - t0 < 1.0, "取消操作不能卡住界面线程"
+    assert w._op is None and w.btnCreate.isEnabled() and w.opBar.isHidden()
+    assert w.stack.currentIndex() == 0
+    print("PASS  创建/加入可取消：取消立刻回到主页并恢复按钮")
+
+    # 停止隧道（最坏要等几个子进程退出）必须放后台，界面线程不能等
+    class _SlowTunnel:
+        def stop(self):
+            time.sleep(1.2)
+
+    w.tunnel = _SlowTunnel()
+    t0 = time.monotonic()
+    w._stop_tunnel()
+    assert time.monotonic() - t0 < 0.5, "停止隧道同步等待了，界面会卡"
+    assert w.tunnel is None
+    w._tunnel_state = "off"
+    w._update_reach()
+    time.sleep(1.3)
+    print("PASS  停止隧道走后台线程（界面线程耗时 < 0.5s）")
 
     # 收尾：断开并停止内嵌服务器
     w.net.leave_room()

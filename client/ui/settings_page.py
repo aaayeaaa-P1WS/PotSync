@@ -7,8 +7,8 @@
 """
 
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton,
-                             QVBoxLayout, QWidget)
+from PyQt5.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel,
+                             QPushButton, QVBoxLayout, QWidget)
 
 from ui.infobutton import InfoButton
 from version import APP_NAME, APP_VERSION
@@ -79,6 +79,17 @@ def build_settings(window) -> QWidget:
         "半透明", window.lblTranslucent,
         "使用 Windows 11 的 Mica 材质；系统版本过低或远程桌面下会自动退回不透明。\n"
         "想强制关闭半透明：设置环境变量 POTSYNC_OPAQUE=1。"))
+    v.addWidget(card)
+
+    # ---------------- 快捷方式（2.7.0）
+    card, box = _card("快捷方式")
+    window.chkShortcutStart = QCheckBox("开始菜单快捷方式")
+    window.chkShortcutDesktop = QCheckBox("桌面快捷方式")
+    box.addWidget(window.chkShortcutStart)
+    box.addWidget(window.chkShortcutDesktop)
+    window.lblShortcutHint = QLabel("")
+    window.lblShortcutHint.setObjectName("tip")
+    box.addWidget(window.lblShortcutHint)
     v.addWidget(card)
 
     # ---------------- 关于

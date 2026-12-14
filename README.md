@@ -8,6 +8,9 @@
 主机勾选一下、点创建房间，程序自动生成公网邀请链接；好友复制链接一键加入，
 无需公网 IP、无需路由器设置、无需注册任何账号。
 
+**v2.7.0 起改用安装包**：从 Releases 下载 `PotSync-Setup-<版本>.exe`，安装后主程序固定为 `PotSync.exe`，以后自动更新只换版本、不换主程序名。
+
+- **v2.7.0 安装包化 + 快捷方式**：发布文件改为带版本号的 `PotSync-Setup-2.7.0.exe`，主程序固定叫 `PotSync.exe`；安装前自动结束正在运行的 PotSync（不再因文件被占用而更新失败）；设置页与安装向导都新增「开始菜单 / 桌面快捷方式」开关；安装流程为「简介 → 安装位置 → 安装进度条 → 快捷方式复选框 → 完成（可点「打开 PotSync」）」，自动更新也走同一套完整安装向导（不静默安装）
 - **v2.6.0 公网状态说人话 + 支持系统代理 + 操作可取消**：房间页用「未连接 / 正在连接 / 已连接 / 已连接但本机无法验证 / 连接失败」五态说明公网入口并写明谁能加入；程序会读 Windows 系统代理，开着 HTTP/HTTPS 代理时公网隧道（cloudflared / bore / pinggy）与校验一起走代理，不用切 TUN；建房、加入、重连都挪到后台，等待时显示进度条与「取消」；本机访问不到公网地址时先请外部节点代为确认，确认能通就标「外部验证通过」
 - **v2.5.2 公网入口失败不再难懂**：建房前先探测各隧道服务的控制端口，被网络
   拦掉的通道直接跳过（不再白等十几秒）；中继已建立但本机域名被墙时按「可让
@@ -114,13 +117,14 @@ potplayer-sync/
 │   ├── firewall.py        # 首次启动防火墙权限申请（UAC + netsh 规则）
 │   ├── updater.py         # 检查更新与自更新（多镜像断点续传 + 退出后替换重启）
 │   ├── version.py         # 版本号（唯一权威来源）
+│   ├── shortcuts.py       # 开始菜单 / 桌面快捷方式（设置页与安装包共用）
 │   ├── net_client.py      # WebSocket 客户端（ws/wss、自动重连、房间 resume、时钟偏移）
 │   ├── sync_engine.py     # 同步引擎（本地侦测 / 远程应用 / 漂移校准 / 播放器重绑）
 │   └── resources/
 │       ├── style.qss       # 界面样式模板（占位符由 theme.py 按主题填充）
 │       └── potsync.ico     # 多尺寸 exe 图标（tools/make_icon.py 生成）
 ├── server/server.py       # VPS 独立部署入口（relay.py 的薄壳）
-├── tests/                 # 十五组自动化测试（协议/重连/播放器重绑/控制桥/端到端/内嵌/
+├── tests/                 # 十六组自动化测试（协议/重连/播放器重绑/控制桥/端到端/内嵌/
 │                          #   隧道/在线链路/GUI/防火墙/更新/匹配/媒体安全）
 ├── tools/
 │   ├── fake_potplayer.py      # 假 PotPlayer 窗口（无真机时的联调用）
@@ -128,6 +132,8 @@ potplayer-sync/
 │   ├── make_icon.py           # 生成多尺寸 .ico（颜色跟随系统强调色）
 │   ├── publish_release.py     # 打 tag / 建 Release / 上传资产
 │   └── upx/                   # UPX 压缩工具（打包用）
+├── installer/PotSync.iss  # Inno Setup 安装包脚本（PotSync-Setup-<版本>.exe）
+├── installer/languages/   # 安装包中文语言文件
 ├── build_client.bat       # 一键打包 dist\PotSync.exe
 └── run_server.bat / run_client.bat   # 源码方式运行
 ```
@@ -227,7 +233,7 @@ build_client.bat            :: 打包 dist\PotSync.exe（自动启用 UPX 压缩
 
 版本号显示在设置页「关于」；点那里的 **检查更新** 按钮（或启动后静默
 自动检查）可检测新版本，按钮右侧会就地显示检查结果。发现新版并确认后，程序自动下载（断点续传 + 多镜像），
-重启即完成替换更新。v1.2.3 起下载完成后会强制校验发布页附带的 SHA-256
+重启即进入更新。v2.7.0 起下载的是带版本号的安装包，随后和手动安装一样走完整安装向导（欢迎 → 安装位置 → 进度 → 快捷方式复选框 → 完成，安装前会自动结束旧进程；不会静默安装）。v1.2.3 起下载完成后会强制校验发布页附带的 SHA-256
 校验和，不一致自动重新完整下载，仍不一致则报错放弃——杜绝损坏的更新包
 进入替换流程；下载临时文件按版本命名，不再复用旧版本残留。
 
@@ -239,8 +245,9 @@ build_client.bat            :: 打包 dist\PotSync.exe（自动启用 UPX 压缩
 "update_repo": "你的GitHub用户名/仓库名"
 ```
 
-读取该仓库最新 Release：tag 为版本号（如 `v1.2.0`），资产中需包含
-`PotSync.exe`，Release 正文作为更新说明。或配置直链：
+读取该仓库最新 Release：tag 为版本号（如 `v2.7.0`），资产中优先选
+`PotSync-Setup-<版本>.exe` 安装包（也兼容旧的 `PotSync.exe` / `PotSync-<版本>.exe`），
+Release 正文作为更新说明。或配置直链：
 
 ```json
 "update_url": "https://你的服务器/version.json"
@@ -248,8 +255,9 @@ build_client.bat            :: 打包 dist\PotSync.exe（自动启用 UPX 压缩
 
 `version.json` 格式：`{"version": "1.2.0", "url": "https://…/PotSync.exe", "notes": "更新说明"}`。
 
-> 发布新版本时：`version.py` 中递增 `APP_VERSION` → 重新打包 → 把
-> `dist\PotSync.exe` 上传到 Release / 更新 version.json 即可。
+> 发布新版本时：`version.py` 中递增 `APP_VERSION` → `build_client.bat` 重新打包 →
+> 用 Inno Setup 的 `ISCC.exe installer\PotSync.iss` 生成 `dist\PotSync-Setup-<版本>.exe`
+> → 上传安装包与 `.sha256` 到 Release（或更新 version.json）即可。
 
 ## 七、同步原理（简述）
 
@@ -300,7 +308,7 @@ python tests\test_ports.py     :: 端口占用预检与 pick_lan_ip 回环兜底
 python tools\live_tunnel_check.py  :: 真实公网隧道联调（需联网，约 1–3 分钟）
 ```
 
-十六组离线测试共 148 项全部通过（test_online / test_tunnel / test_proxy 覆盖三通道竞速、代理桥与外部验证、被墙回落、时钟
+十六组离线测试共 149 项全部通过（test_online / test_tunnel / test_proxy 覆盖三通道竞速、代理桥与外部验证、被墙回落、时钟
 滤波与 seek 死区/节流；GUI 组补导航、强调色、半透明配色、设置页 ⓘ 与更新内容
 窗口断言；updater 组补自更新脚本的占位符替换、PID 等待、改名顶替与回滚断言）。
 真实网络下还验证了程序界面创建公网房间、另一客户端经默认代理路径加入并接收

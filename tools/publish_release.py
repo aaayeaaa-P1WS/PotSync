@@ -135,8 +135,11 @@ def main() -> int:
     if not notes.exists():
         sys.exit(f"缺少发布正文：{notes}")
     body = notes.read_text(encoding="utf-8")
-    exe = ROOT / "dist" / "PotSync.exe"
-    sha = ROOT / "dist" / "PotSync.exe.sha256"
+    # 2.7.0 起主发布资产是安装包 PotSync-Setup-<版本>.exe；仍兼容旧的单文件 exe。
+    dist = ROOT / "dist"
+    setup = dist / f"PotSync-Setup-{tag.lstrip('vV')}.exe"
+    exe = setup if setup.exists() else dist / "PotSync.exe"
+    sha = exe.with_name(exe.name + ".sha256")
     for f in (exe, sha):
         if not f.exists():
             sys.exit(f"缺少资产：{f}")

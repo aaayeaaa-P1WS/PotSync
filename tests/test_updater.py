@@ -113,6 +113,51 @@ def main() -> int:
         raise AssertionError("无 exe 资产应抛 ValueError")
     except ValueError:
         pass
+    # 2.7.0：主资产是安装包，优先选它并匹配同名校验和
+    rel3 = {"tag_name": "v2.7.0", "body": "安装包",
+            "assets": [
+                {"name": "PotSync-Setup-2.7.0.exe",
+                 "browser_download_url": "http://x/PotSync-Setup-2.7.0.exe"},
+                {"name": "PotSync-Setup-2.7.0.exe.sha256",
+                 "browser_download_url": "http://x/PotSync-Setup-2.7.0.exe.sha256"},
+                {"name": "PotSync-2.7.0.exe",
+                 "browser_download_url": "http://x/PotSync-2.7.0.exe"},
+                {"name": "other-tool.exe",
+                 "browser_download_url": "http://x/other.exe"}]}
+    info_setup = updater._parse_github_release(rel3)
+    assert info_setup.url.endswith("PotSync-Setup-2.7.0.exe"), "优先安装包资产"
+    assert info_setup.sha256_url.endswith("PotSync-Setup-2.7.0.exe.sha256")
+    rel4 = dict(rel3, assets=[a for a in rel3["assets"] if "Setup" not in a["name"]])
+    info_old = updater._parse_github_release(rel4)
+    assert info_old.url.endswith("PotSync-2.7.0.exe"), "没有安装包时仍兼容旧 exe"
+    assert updater.is_installer(info_setup.url) is True
+    assert updater.is_installer(info_old.url) is False
+    args = updater.installer_args(Path("C:/u/PotSync-Setup-2.7.0.exe"),
+                                  Path("C:/app/PotSync"))
+    assert args[0].endswith("PotSync-Setup-2.7.0.exe")
+    assert "/DIR=C:\\app\\PotSync" in args, args
+    assert "/SILENT" not in args and "/AUTOUPDATE=1" not in args, \
+        "自动更新也要走完整安装向导，不能静默安装"
+
+    class _DummyPopen:
+        calls = []
+
+        def __init__(self, *a, **kw):
+            _DummyPopen.calls.append((a, kw))
+
+    orig_popen = updater.subprocess.Popen
+    updater.subprocess.Popen = _DummyPopen
+    try:
+        updater.apply_and_restart(Path("C:/app/PotSync/PotSync.exe"),
+                                  Path("C:/u/PotSync-Setup-2.7.0.exe"), old_pid=1)
+    finally:
+        updater.subprocess.Popen = orig_popen
+    assert len(_DummyPopen.calls) == 1
+    argv = _DummyPopen.calls[0][0][0]
+    assert argv[0].endswith("PotSync-Setup-2.7.0.exe") and "/SILENT" not in argv
+    assert "/DIR=C:\\app\\PotSync" in argv
+    print("PASS  2.7.0 安装包资产识别 / 完整安装向导参数 / apply_and_restart 走安装包")
+
     # version.json 可内联 sha256
     info3 = updater._parse_version_json(
         {"version": "2.0.0", "url": "http://x/PotSync.exe",

@@ -165,9 +165,22 @@ def test_control_precheck_skips_blocked_provider():
     """控制端口连不上的通道要被跳过，不再白等十几秒。"""
     provider = tunnel.TunnelProvider()
     provider.control = ("127.0.0.1", 1)      # 没人监听
-    ok, why = tunnel.TunnelManager._control_reachable(provider, timeout=0.5)
+    # 这个断言说的是「直连」的结论；本机开着 HTTP 系统代理时隧道要走代理试，
+    # 不再按直连结果拦通道（见下一个测试），所以这里固定成无代理环境。
+    with patch.object(tunnel, "system_proxy_url", lambda: ""):
+        ok, why = tunnel.TunnelManager._control_reachable(provider, timeout=0.5)
     assert ok is False and "连不上" in why, (ok, why)
     print("PASS  控制端口不可达的通道会被跳过")
+
+
+def test_control_precheck_defers_to_proxy_when_system_proxy_on():
+    """开着系统代理时，直连不通不再等于通道不通：交给走代理的隧道进程自己试。"""
+    provider = tunnel.TunnelProvider()
+    provider.control = ("127.0.0.1", 1)
+    with patch.object(tunnel, "system_proxy_url", lambda: "http://127.0.0.1:7890"):
+        ok, why = tunnel.TunnelManager._control_reachable(provider, timeout=0.5)
+    assert ok is True and why == "", (ok, why)
+    print("PASS  系统代理开启时不按直连结果拦掉通道")
 
 
 # --------------------------------------------------------------------------- #

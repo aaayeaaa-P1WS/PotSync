@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import socket
 import sys
@@ -44,6 +45,7 @@ from ui.settings_page import build_settings
 from ui.sidebar import Sidebar
 from version import APP_NAME, APP_VERSION
 import firewall
+import shortcuts
 import updater
 
 log = logging.getLogger("potsync.ui")
@@ -341,7 +343,12 @@ class MainWindow(QMainWindow):
         safe_ver = "".join(c if (c.isalnum() or c in ".-") else "_"
                            for c in info.version)
         # 固定落在 ~/.potsync/updates/：即便替换失败，安装包也还在，可手动运行
-        new_exe = updater.updates_dir() / f"PotSync-{safe_ver}.exe"
+        if updater.is_installer(info.url):
+            # 安装包保留原始带版本号的文件名：PotSync-Setup-2.7.0.exe
+            fname = os.path.basename(info.url.split("?", 1)[0])
+            new_exe = updater.updates_dir() / (fname or f"PotSync-Setup-{safe_ver}.exe")
+        else:
+            new_exe = updater.updates_dir() / f"PotSync-{safe_ver}.exe"
         if new_exe.exists() and new_exe.stat().st_size > 1_000_000:
             new_exe.unlink()        # 上一轮残留，重新下载避免拼接到坏文件
         self.status.showMessage("正在下载新版本…", 10000)
@@ -535,6 +542,37 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._log(f"打开日志目录失败：{exc}")
 
+    # ---------- 快捷方式（2.7.0） ----------
+
+    def _refresh_shortcuts(self) -> None:
+        """把复选框状态同步成快捷方式是否真实存在。"""
+        for where, name in (("desktop", "chkShortcutDesktop"),
+                            ("start_menu", "chkShortcutStart")):
+            chk = getattr(self, name, None)
+            if chk is None:
+                continue
+            chk.blockSignals(True)
+            try:
+                chk.setChecked(shortcuts.is_present(where))
+            finally:
+                chk.blockSignals(False)
+
+    def _on_shortcut_toggled(self, where: str, checked: bool) -> None:
+        ok, err = shortcuts.apply(where, checked)
+        label = shortcuts.LABELS.get(where, where)
+        hint = getattr(self, "lblShortcutHint", None)
+        if ok:
+            msg = f"已创建{label}快捷方式" if checked else f"已删除{label}快捷方式"
+            if hint is not None:
+                hint.setText(msg)
+            self._log(msg)
+            return
+        if hint is not None:
+            hint.setText(f"{label}快捷方式设置失败：{err}")
+        self._log(f"⚠ {label}快捷方式设置失败：{err}")
+        self._refresh_shortcuts()
+        ui_message.warn(self, "快捷方式", f"{label}快捷方式设置失败：\n{err}")
+
     # ================= 信号接线 =================
 
     def _wire(self) -> None:
@@ -547,6 +585,13 @@ class MainWindow(QMainWindow):
         self._sigFirewall.connect(self._on_firewall_done)
         self._sigUpdateResult.connect(self._on_update_result)
         self._sigUpdateReady.connect(self._on_update_ready)
+        for where, name in (("desktop", "chkShortcutDesktop"),
+                            ("start_menu", "chkShortcutStart")):
+            chk = getattr(self, name, None)
+            if chk is not None:
+                chk.toggled.connect(
+                    lambda checked, w=where: self._on_shortcut_toggled(w, checked))
+        self._refresh_shortcuts()
         n = self.net
         n.sigConnecting.connect(self._on_connecting)
         n.sigConnected.connect(self._on_connected)
@@ -1374,4 +1419,3 @@ class MainWindow(QMainWindow):
                 pass
         self._stop_embedded()
         super().closeEvent(event)
-

@@ -11,7 +11,7 @@
 2. ~/.potsync/config.json 中 "update_repo"：GitHub 仓库 "owner/repo"
 3. 内置默认仓库 DEFAULT_UPDATE_REPO（官方发布仓库，所有客户端开箱即可检查更新）
 
-GitHub 仓库读取其最新 Release（tag 为版本号，资产中包含 PotSync.exe，正文为更新说明）。
+GitHub 仓库读取其最新 Release（tag 为版本号，资产包含安装包 PotSync-Setup-<版本>.exe 或旧式独立 exe，正文为更新说明）。
 
 发现新版本后：断点续传下载（复用隧道模块的多镜像下载器）→ 生成替换批处理
 → 重启软件完成自更新（Windows 无法替换运行中的 exe，故由批处理在退出后替换）。
@@ -95,24 +95,46 @@ def _parse_version_json(data: dict) -> UpdateInfo:
 
 def _parse_github_release(data: dict) -> UpdateInfo:
     version = str(data.get("tag_name") or data.get("name") or "")
-    exe_urls, sha256_url = [], ""
+    assets = []
     for asset in data.get("assets", []):
         name = str(asset.get("name", "")).lower()
         dl = str(asset.get("browser_download_url", ""))
-        if name.endswith(".sha256"):
-            sha256_url = dl
-        elif name.endswith(".exe"):
-            exe_urls.append(dl)
-    pot = [u for u in exe_urls if "potsync" in u.lower()]
-    # 2.5.0 起发布资产改名为 PotSync-<版本>.exe；旧版仍能找到带 potsync 的 exe，
-    # 所以新老命名都能识别，优先挑文件名里带本版本号的那个。
+        if dl:
+            assets.append((name, dl))
+    exe_assets = [a for a in assets if a[0].endswith(".exe")]
+    sha_assets = [a for a in assets if a[0].endswith(".sha256")]
     ver_digits = "".join(ch for ch in version if ch.isdigit())
-    versioned = [u for u in pot if ver_digits and ver_digits in u]
-    url = (versioned or pot or exe_urls or [""])[0]
+
+    def pick(pool):
+        versioned = [a for a in pool if ver_digits and ver_digits in a[0]]
+        return (versioned or pool or [("", "")])[0]
+
+    # 2.7.0 起主发布资产是安装包 PotSync-Setup-<版本>.exe：自动更新下载它，
+    # 用 Inno Setup 的完整安装向导升级（装好后主程序一直叫 PotSync.exe）。
+    chosen = pick([a for a in exe_assets if "potsync" in a[0] and "setup" in a[0]])
+    if not chosen[1]:
+        # 旧命名（PotSync-<版本>.exe / PotSync.exe）仍然识别
+        chosen = pick([a for a in exe_assets if "potsync" in a[0]])
+    if not chosen[1]:
+        chosen = pick(exe_assets)
+    name, url = chosen
     if not version or not url:
-        raise ValueError("Release 中未找到版本号或 exe 资产")
+        raise ValueError("Release 中未找到版本号或安装包资产")
+    sha256_url = ""
+    for sn, sd in sha_assets:              # 优先同名文件：<资产>.sha256
+        if name and sn == name + ".sha256":
+            sha256_url = sd
+            break
+    if not sha256_url and sha_assets:      # 兼容旧发布的另一个名字
+        sha256_url = sha_assets[-1][1]
     return UpdateInfo(version, url, str(data.get("body", "")),
                       sha256_url=sha256_url)
+
+
+def is_installer(path) -> bool:
+    """文件名是否是安装包（如 PotSync-Setup-2.7.0.exe），而不是直接运行的主程序。"""
+    name = str(path).replace("\\", "/").split("/")[-1].split("?")[0].lower()
+    return name.endswith(".exe") and "setup" in name
 
 
 def configured_source(cfg: dict) -> Optional[str]:
@@ -276,9 +298,29 @@ def launch_flags() -> int:
     return int(create_no_window) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
 
+def installer_args(new_exe: Path, install_dir: Path) -> list:
+    """升级参数：走完整安装向导（和手动安装一样）；/DIR 只是预填安装位置。"""
+    return [str(new_exe), f"/DIR={install_dir}"]
+
+
 def apply_and_restart(current_exe: Path, new_exe: Path,
                       old_pid: Optional[int] = None) -> None:
-    """启动更新脚本（调用方随后应立即退出本程序）。"""
+    """启动更新（调用方随后应立即退出本程序）。
+
+    安装包（2.7.0 起）：以完整安装向导运行 Inno Setup 安装包（欢迎 → 安装位置 →
+    进度 → 快捷方式 → 完成），安装位置预填为当前程序所在目录；安装器自己会
+    结束仍在运行的 PotSync（PrepareToInstall），装完由向导的「打开 PotSync」启动。
+    独立 exe（旧资产命名）：仍走 PowerShell 替换脚本。
+    """
+    if is_installer(new_exe):
+        subprocess.Popen(
+            installer_args(new_exe, Path(current_exe).parent),
+            creationflags=launch_flags(), close_fds=True,
+            cwd=str(Path(new_exe).parent),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return
     script = make_update_script(current_exe, new_exe, old_pid)
     # 关键：这里绝对不能用 DETACHED_PROCESS。
     # PowerShell 5.1 在 DETACHED_PROCESS 下没有可用控制台，-File 脚本会静默退出：

@@ -3,4 +3,4 @@
 """PotSync 版本信息（唯一权威来源）。"""
 
 APP_NAME = "PotSync"
-APP_VERSION = "2.7.0"
+APP_VERSION = "3.0.0"

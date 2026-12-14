@@ -1,190 +1,279 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""主页：个人资料 / 创建房间 / 加入房间。
+"""主页（一起看）：个人资料、创建房间、加入房间。
 
-版式参考 Windows 11 设置应用的「卡片 + 分组」：标题区、分组卡片、
-右对齐的说明文字与底部工具条。控件仍挂回主窗口（self.editNickname 等），
-窗口负责流程；这样测试和内部代码可直接用窗口属性访问控件。
+3.0.0 界面重做：
+- 页面最大宽度 1040，左右留白随窗口宽度自适应并居中；
+- 宽窗口中「创建房间」与「加入房间」并排两列，窗口变窄自动改为上下堆叠；
+- 统一的字号层级 / 图标底座 / 大号主行动按钮（QSS 的 [cta="true"]）。
 """
 
+from __future__ import annotations
+
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
-                             QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
-                             QWidget)
+from PyQt5.QtWidgets import (QCheckBox, QFrame, QGridLayout, QHBoxLayout,
+                             QLabel, QLineEdit, QPushButton, QSizePolicy,
+                             QVBoxLayout, QWidget)
 
 from ui.infobutton import attach_hint
+from ui.widgets import IconTile, ScrollPage
+
+# 页面宽度达到这个值才把「创建 / 加入」并排；再窄就上下排。
+WIDE_LAYOUT_MIN = 780
 
 
-def _card(title: str, desc: str = "", spacing: int = 10) -> tuple:
-    """返回 (卡片, 内容布局)。卡片自带标题与说明，内容从分割线下方开始。"""
-    card = QFrame()
-    card.setObjectName("card")
-    box = QVBoxLayout(card)
-    box.setContentsMargins(16, 12, 16, 16)
-    box.setSpacing(spacing)
+class HomePage(ScrollPage):
+    """主页。"""
 
-    head = QVBoxLayout()
-    head.setSpacing(3)
-    lbl = QLabel(title)
-    lbl.setObjectName("sectionTitle")
-    head.addWidget(lbl)
-    if desc:
-        sub = QLabel(desc)
-        sub.setObjectName("tip")
-        sub.setWordWrap(True)
+    def __init__(self, window):
+        super().__init__(max_width=1040, top=28, bottom=26, side=32)
+        self._window = window
+        self._wide = None
+        self.v.setSpacing(18)
+        self._build(window)
+        self._apply_columns()
+
+    # ------------------------------------------------------------------
+    # 构建
+    # ------------------------------------------------------------------
+    def _build(self, w) -> None:
+        v = self.v
+
+        # 标题区
+        head = QVBoxLayout()
+        head.setSpacing(4)
+        title = QLabel("一起看")
+        title.setObjectName("title")
+        sub = QLabel("在多台电脑之间同步 PotPlayer 的播放、暂停与进度")
+        sub.setObjectName("subtitle")
+        head.addWidget(title)
         head.addWidget(sub)
-    box.addLayout(head)
-    return card, box
+        v.addLayout(head)
 
+        # 操作进度条（带「取消」）
+        bar = QFrame()
+        bar.setObjectName("opBar")
+        bar.setVisible(False)
+        bh = QHBoxLayout(bar)
+        bh.setContentsMargins(16, 8, 8, 8)
+        bh.setSpacing(10)
+        w.lblOp = QLabel("")
+        w.lblOp.setObjectName("opText")
+        w.lblOp.setWordWrap(True)
+        w.btnCancelOp = QPushButton("取消")
+        w.btnCancelOp.setObjectName("outlineBtn")
+        w.btnCancelOp.setCursor(Qt.PointingHandCursor)
+        w.btnCancelOp.setToolTip("取消当前操作")
+        w.btnCancelOp.clicked.connect(w._cancel_op)
+        bh.addWidget(w.lblOp, 1)
+        bh.addWidget(w.btnCancelOp, 0, Qt.AlignVCenter)
+        w.opBar = bar
+        v.addWidget(bar)
 
-def _field(label: str, widget: QWidget, hint: str = "") -> QWidget:
-    """标签在上、控件在下的表单行（Win11 设置页常见排法）。"""
-    holder = QWidget()
-    v = QVBoxLayout(holder)
-    v.setContentsMargins(0, 0, 0, 0)
-    v.setSpacing(4)
-    lab = QLabel(label)
-    lab.setObjectName("fieldLabel")
-    v.addWidget(lab)
-    v.addWidget(widget)
-    if hint:
-        tip = QLabel(hint)
+        # 个人资料（横条卡片）
+        prof = QFrame()
+        prof.setObjectName("card")
+        ph = QHBoxLayout(prof)
+        ph.setContentsMargins(18, 14, 18, 14)
+        ph.setSpacing(14)
+        ph.addWidget(IconTile("user", 40, 20, "neutral"), 0, Qt.AlignVCenter)
+        pcol = QVBoxLayout()
+        pcol.setSpacing(7)
+        ptext = QVBoxLayout()
+        ptext.setSpacing(1)
+        pt = QLabel("个人资料")
+        pt.setObjectName("cardTitle")
+        ps = QLabel("昵称会显示在房间成员列表里，随时可以改。")
+        ps.setObjectName("cardSub")
+        ptext.addWidget(pt)
+        ptext.addWidget(ps)
+        pcol.addLayout(ptext)
+        irow = QHBoxLayout()
+        irow.setSpacing(8)
+        w.editNickname = QLineEdit()
+        w.editNickname.setPlaceholderText("给自己起个名字")
+        w.editNickname.setMaxLength(24)
+        w.editNickname.setClearButtonEnabled(True)
+        w.editNickname.returnPressed.connect(w._save_nickname)
+        w.btnSaveNick = QPushButton("保存")
+        w.btnSaveNick.setObjectName("outlineBtn")
+        w.btnSaveNick.setCursor(Qt.PointingHandCursor)
+        w.btnSaveNick.setMinimumWidth(76)
+        w.btnSaveNick.clicked.connect(w._save_nickname)
+        irow.addWidget(w.editNickname, 1)
+        irow.addWidget(w.btnSaveNick)
+        pcol.addLayout(irow)
+        ph.addLayout(pcol, 1)
+        v.addWidget(prof)
+
+        # 创建 / 加入：响应式两列网格
+        host = QWidget()
+        host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._grid = QGridLayout(host)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setHorizontalSpacing(16)
+        self._grid.setVerticalSpacing(16)
+        self.create_card = QFrame()
+        self.create_card.setObjectName("heroCard")
+        self.join_card = QFrame()
+        self.join_card.setObjectName("card")
+        self._grid.addWidget(self.create_card, 0, 0)
+        self._grid.addWidget(self.join_card, 0, 1)
+        self._grid.setColumnStretch(0, 1)
+        self._grid.setColumnStretch(1, 1)
+        v.addWidget(host)
+
+        self._build_create(w, self.create_card)
+        self._build_join(w, self.join_card)
+
+        # 页面脚注
+        foot = QHBoxLayout()
+        foot.setContentsMargins(2, 0, 2, 0)
+        tip = QLabel("双方需要打开同一个视频文件；房间号即邀请凭证，请只分享给一起看的人。")
         tip.setObjectName("tip")
         tip.setWordWrap(True)
-        v.addWidget(tip)
-    return holder
+        foot.addWidget(tip, 1)
+        v.addLayout(foot)
+
+    def _build_create(self, w, card: QFrame) -> None:
+        box = QVBoxLayout(card)
+        box.setContentsMargins(22, 18, 22, 22)
+        box.setSpacing(12)
+
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        head.addWidget(IconTile("broadcast", 44, 22, "accent"), 0, Qt.AlignTop)
+        ht = QVBoxLayout()
+        ht.setSpacing(2)
+        t = QLabel("创建房间")
+        t.setObjectName("cardTitleLarge")
+        s = QLabel("由你来当主机，好友通过房间号加入。")
+        s.setObjectName("cardSub")
+        s.setWordWrap(True)
+        ht.addWidget(t)
+        ht.addWidget(s)
+        head.addLayout(ht, 1)
+        box.addLayout(head)
+        box.addSpacing(6)
+
+        w.chkHost = QCheckBox("在本机启动中继服务器")
+        w.chkHost.setCursor(Qt.PointingHandCursor)
+        attach_hint(w.chkHost, "不用单独装服务端：这台电脑会开一个中继端口，同一网络里的朋友可以直接加入。")
+        w.chkHost.toggled.connect(w._toggle_host_mode)
+        box.addWidget(w.chkHost)
+        d1 = QLabel("由这台电脑直接做主机，同一个网络里的朋友可以连上来。")
+        d1.setObjectName("optionDesc")
+        d1.setWordWrap(True)
+        d1.setContentsMargins(27, 0, 0, 0)
+        box.addWidget(d1)
+
+        tunnel = QWidget()
+        tl = QVBoxLayout(tunnel)
+        tl.setContentsMargins(27, 2, 0, 0)
+        tl.setSpacing(4)
+        w.chkTunnel = QCheckBox("开启内网穿透，异地好友可直接加入")
+        w.chkTunnel.setCursor(Qt.PointingHandCursor)
+        attach_hint(w.chkTunnel, "自动生成公网地址（Cloudflare / Pinggy 等通道），不需要设置路由器端口映射。")
+        tl.addWidget(w.chkTunnel)
+        d2 = QLabel("自动生成公网地址，不用设置路由器；首次使用会先下载组件。")
+        d2.setObjectName("optionDesc")
+        d2.setWordWrap(True)
+        tl.addWidget(d2)
+        box.addWidget(tunnel)
+
+        box.addStretch(1)
+
+        w.btnCreate = QPushButton("创建房间")
+        w.btnCreate.setObjectName("primaryBtn")
+        w.btnCreate.setProperty("cta", True)
+        w.btnCreate.setCursor(Qt.PointingHandCursor)
+        w.btnCreate.clicked.connect(w._create_room)
+        box.addWidget(w.btnCreate)
+
+    def _build_join(self, w, card: QFrame) -> None:
+        box = QVBoxLayout(card)
+        box.setContentsMargins(22, 18, 22, 22)
+        box.setSpacing(12)
+
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        head.addWidget(IconTile("link", 44, 22, "neutral"), 0, Qt.AlignTop)
+        ht = QVBoxLayout()
+        ht.setSpacing(2)
+        t = QLabel("加入房间")
+        t.setObjectName("cardTitleLarge")
+        s = QLabel("输入好友分享的房间号或邀请链接。")
+        s.setObjectName("cardSub")
+        s.setWordWrap(True)
+        ht.addWidget(t)
+        ht.addWidget(s)
+        head.addLayout(ht, 1)
+        box.addLayout(head)
+        box.addSpacing(4)
+
+        lab = QLabel("服务器地址")
+        lab.setObjectName("fieldLabel")
+        w.editServer = QLineEdit()
+        w.editServer.setPlaceholderText("1.2.3.4:8765")
+        w.editServer.setClearButtonEnabled(True)
+        hint = QLabel("局域网填内网地址；好友用公网地址（主机开了内网穿透会自动生成）。")
+        hint.setObjectName("tip")
+        hint.setWordWrap(True)
+        box.addWidget(lab)
+        box.addWidget(w.editServer)
+        box.addWidget(hint)
+
+        lab2 = QLabel("房间号 / 邀请链接")
+        lab2.setObjectName("fieldLabel")
+        w.editJoin = QLineEdit()
+        w.editJoin.setPlaceholderText("房间号，或 potsync://… 邀请链接")
+        w.editJoin.setClearButtonEnabled(True)
+        w.editJoin.returnPressed.connect(w._join_from_input)
+        box.addSpacing(2)
+        box.addWidget(lab2)
+        box.addWidget(w.editJoin)
+
+        box.addSpacing(4)
+        brow = QHBoxLayout()
+        brow.setSpacing(8)
+        w.btnJoin = QPushButton("加入房间")
+        w.btnJoin.setObjectName("primaryBtn")
+        w.btnJoin.setProperty("cta", True)
+        w.btnJoin.setCursor(Qt.PointingHandCursor)
+        w.btnJoin.clicked.connect(w._join_from_input)
+        w.btnJoinClip = QPushButton("从剪贴板读取")
+        w.btnJoinClip.setObjectName("outlineBtn")
+        w.btnJoinClip.setProperty("cta", True)
+        w.btnJoinClip.setCursor(Qt.PointingHandCursor)
+        attach_hint(w.btnJoinClip, "读取剪贴板里的邀请链接或房间号并填进来。")
+        w.btnJoinClip.clicked.connect(w._join_from_clipboard)
+        brow.addWidget(w.btnJoin, 3)
+        brow.addWidget(w.btnJoinClip, 2)
+        box.addLayout(brow)
+
+    # ------------------------------------------------------------------
+    # 响应式两列
+    # ------------------------------------------------------------------
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_columns()
+
+    def _apply_columns(self) -> None:
+        wide = self.width() >= WIDE_LAYOUT_MIN
+        if wide == self._wide:
+            return
+        self._wide = wide
+        self._grid.removeWidget(self.create_card)
+        self._grid.removeWidget(self.join_card)
+        self._grid.setColumnStretch(0, 1)
+        self._grid.setColumnStretch(1, 1 if wide else 0)
+        if wide:
+            self._grid.addWidget(self.create_card, 0, 0)
+            self._grid.addWidget(self.join_card, 0, 1)
+        else:
+            self._grid.addWidget(self.create_card, 0, 0)
+            self._grid.addWidget(self.join_card, 1, 0)
 
 
-def build_home(window) -> QWidget:
-    page = QWidget()
-    outer = QVBoxLayout(page)
-    outer.setContentsMargins(0, 0, 0, 0)
-    outer.setSpacing(0)
-
-    scroll = QScrollArea()
-    scroll.setWidgetResizable(True)
-    scroll.setFrameShape(QFrame.NoFrame)
-    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-    outer.addWidget(scroll)
-
-    body = QWidget()
-    scroll.setWidget(body)
-    body_row = QHBoxLayout(body)
-    body_row.setContentsMargins(32, 22, 32, 16)
-    body_row.setSpacing(0)
-
-    column = QWidget()
-    column.setMaximumWidth(860)
-    column.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-    v = QVBoxLayout(column)
-    v.setContentsMargins(0, 0, 0, 0)
-    v.setSpacing(12)
-
-    # ---------------- 标题区
-    header = QVBoxLayout()
-    header.setSpacing(4)
-    title = QLabel("一起看")
-    title.setObjectName("title")
-    subtitle = QLabel("在多台电脑之间同步 PotPlayer 的播放、暂停与进度")
-    subtitle.setObjectName("subtitle")
-    header.addWidget(title)
-    header.addWidget(subtitle)
-    v.addLayout(header)
-    v.addSpacing(4)
-
-    # ---------------- 操作进度条（创建 / 加入房间时出现，可随时取消）
-    window.opBar = QFrame()
-    window.opBar.setObjectName("opBar")
-    op_row = QHBoxLayout(window.opBar)
-    op_row.setContentsMargins(14, 8, 8, 8)
-    op_row.setSpacing(10)
-    window.lblOp = QLabel("")
-    window.lblOp.setObjectName("opText")
-    window.lblOp.setWordWrap(True)
-    window.btnCancelOp = QPushButton("取消")
-    window.btnCancelOp.setObjectName("outlineBtn")
-    window.btnCancelOp.setMinimumHeight(28)
-    window.btnCancelOp.setCursor(Qt.PointingHandCursor)
-    window.btnCancelOp.clicked.connect(window._cancel_op)
-    op_row.addWidget(window.lblOp, 1)
-    op_row.addWidget(window.btnCancelOp)
-    window.opBar.setVisible(False)
-    v.addWidget(window.opBar)
-
-    # ---------------- 个人资料
-    card, box = _card("个人资料", "昵称会显示在房间成员列表里，随时可以改。")
-    row = QHBoxLayout()
-    row.setSpacing(8)
-    window.editNickname = QLineEdit()
-    window.editNickname.setPlaceholderText("给自己起个名字")
-    window.editNickname.setMaxLength(24)
-    window.btnSaveNick = QPushButton("保存")
-    window.btnSaveNick.setObjectName("outlineBtn")
-    window.btnSaveNick.setMinimumHeight(34)
-    window.btnSaveNick.clicked.connect(window._save_nickname)
-    row.addWidget(window.editNickname, 1)
-    row.addWidget(window.btnSaveNick)
-    box.addLayout(row)
-    v.addWidget(card)
-
-    # ---------------- 创建房间
-    card, box = _card("创建房间", "由你来当主机，好友通过房间号加入。")
-    window.chkHost = QCheckBox("在本机启动中继服务器")
-    attach_hint(window.chkHost,
-                "建房时自动在本机启动中继服务器。只和同一局域网的朋友一起看，"
-                "不用勾内网穿透。")
-    window.chkHost.toggled.connect(window._toggle_host_mode)
-    box.addWidget(window.chkHost)
-
-    tunnel_row = QHBoxLayout()
-    tunnel_row.setContentsMargins(22, 0, 0, 0)
-    window.chkTunnel = QCheckBox("内网穿透（自动生成公网地址，异地好友可直接加入）")
-    attach_hint(window.chkTunnel,
-                "通过 Cloudflare 免费隧道把本机服务器暴露到公网，自动生成邀请链接。"
-                "首次使用会自动下载组件（约 30MB），无需注册。")
-    tunnel_row.addWidget(window.chkTunnel, 1)
-    box.addLayout(tunnel_row)
-
-    window.btnCreate = QPushButton("创建房间")
-    window.btnCreate.setObjectName("primaryBtn")
-    window.btnCreate.setMinimumHeight(36)
-    window.btnCreate.clicked.connect(window._create_room)
-    box.addWidget(window.btnCreate)
-    v.addWidget(card)
-
-    # ---------------- 加入房间
-    card, box = _card("加入房间", "输入好友分享的房间号或邀请链接。")
-    window.editServer = QLineEdit()
-    window.editServer.setPlaceholderText("1.2.3.4:8765")
-    box.addWidget(_field("服务器地址", window.editServer,
-                         "局域网填内网地址；好友用公网地址（主机开了内网穿透会自动生成）。"))
-
-    window.editJoin = QLineEdit()
-    window.editJoin.setPlaceholderText("房间号，或 potsync://… 邀请链接")
-    box.addWidget(_field("房间号 / 邀请链接", window.editJoin))
-
-    row = QHBoxLayout()
-    row.setSpacing(8)
-    window.btnJoin = QPushButton("加入房间")
-    window.btnJoin.setObjectName("primaryBtn")
-    window.btnJoin.setMinimumHeight(36)
-    window.btnJoin.clicked.connect(window._join_from_input)
-    window.btnJoinClip = QPushButton("从剪贴板读取")
-    window.btnJoinClip.setObjectName("outlineBtn")
-    window.btnJoinClip.setMinimumHeight(36)
-    attach_hint(window.btnJoinClip, "读取剪贴板里的邀请链接并直接加入")
-    window.btnJoinClip.clicked.connect(window._join_from_clipboard)
-    row.addWidget(window.btnJoin, 1)
-    row.addWidget(window.btnJoinClip)
-    box.addLayout(row)
-
-    tip = QLabel("双方需要打开同一个视频文件；房间号即邀请凭证，请只分享给一起看的人。")
-    tip.setObjectName("tip")
-    tip.setWordWrap(True)
-    box.addWidget(tip)
-    v.addWidget(card)
-
-    v.addStretch(1)
-
-    body_row.addWidget(column, 1)
-    return page
+def build_home(window):
+    return HomePage(window)

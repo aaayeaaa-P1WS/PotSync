@@ -165,7 +165,9 @@ class Palette:
     danger: str
     danger_soft: str
     success: str
+    success_soft: str
     warn: str
+    warn_soft: str
     scroll: str
     scroll_hover: str
 
@@ -209,6 +211,16 @@ class Palette:
         data["selected_a"] = _rgba(self.selected, 0.72 if self.translucent else 1.0)
         data["status_a"] = _rgba(self.sidebar, 0.86 if self.translucent else 1.0)
         data["border_a"] = _rgba(self.border, 0.85 if self.translucent else 1.0)
+        data["success_line"] = blend(self.success, self.surface,
+                                      0.55 if self.mode == "light" else 0.45)
+        data["warn_line"] = blend(self.warn, self.surface,
+                                  0.55 if self.mode == "light" else 0.45)
+        data["danger_line"] = blend(self.danger, self.surface,
+                                    0.55 if self.mode == "light" else 0.45)
+        data["accent_line"] = blend(self.accent, self.surface,
+                                    0.58 if self.mode == "light" else 0.52)
+        data["radius_card"] = "12px"
+        data["radius_pill"] = "999px"
         data["radius"] = "8px"
         data["radius_small"] = "4px"
         data["font_family"] = ('"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", '
@@ -326,29 +338,32 @@ def build_palette(mode: Optional[str] = None, accent: Optional[str] = None,
         translucent = backdrop_available()
 
     if mode == "light":
-        bg, bg_end = "#f4f5f7", "#e9edf3"
-        surface, surface_alt, surface_hover = "#ffffff", "#f6f6f8", "#eeeef2"
-        border, border_strong = "#e2e2e6", "#cfcfd6"
-        text, text_dim, text_muted = "#1b1b1f", "#5c5c66", "#8a8a94"
-        selected, sidebar, log_bg = "#e8e8ee", "#eef0f4", "#fafbfc"
-        danger, danger_soft = "#c42b1c", "#fde7e9"
-        success, warn = "#0f7b0f", "#9d5d00"
-        scroll, scroll_hover = "#cfcfd6", "#b4b4bd"
+        bg, bg_end = "#f3f5f8", "#e9eef5"
+        surface, surface_alt, surface_hover = "#ffffff", "#f5f7fa", "#eaeef4"
+        border, border_strong = "#e1e6ee", "#c3ccd8"
+        text, text_dim, text_muted = "#15181d", "#4d5663", "#7e8997"
+        sidebar, log_bg = "#eef1f6", "#f7f9fc"
+        danger, danger_soft = "#c02a1d", "#fdeceb"
+        success, success_soft = "#0e6f1c", "#e8f5e9"
+        warn, warn_soft = "#8a5200", "#fff4dc"
+        scroll, scroll_hover = "#c5cedb", "#a8b4c4"
         on_accent = "#ffffff"
         accent_text = accent
     else:
-        bg, bg_end = "#1f1f23", "#262a31"
-        surface, surface_alt, surface_hover = "#2b2b31", "#323238", "#3a3a42"
-        border, border_strong = "#3d3d45", "#4d4d57"
-        text, text_dim, text_muted = "#f2f2f5", "#a8a8b3", "#7c7c88"
-        selected, sidebar, log_bg = "#383840", "#242428", "#232327"
-        danger, danger_soft = "#ff99a4", "#4a2327"
-        success, warn = "#6ccb5f", "#fce100"
-        scroll, scroll_hover = "#4a4a54", "#5c5c68"
-        on_accent = "#15161a"
+        bg, bg_end = "#191b1f", "#20242b"
+        surface, surface_alt, surface_hover = "#272b32", "#30353e", "#3a404b"
+        border, border_strong = "#3a414c", "#55606e"
+        text, text_dim, text_muted = "#f3f5f8", "#bcc4cf", "#8f99a8"
+        sidebar, log_bg = "#1d2026", "#1e2228"
+        danger, danger_soft = "#ffb1aa", "#4a2521"
+        success, success_soft = "#78d07a", "#1f3524"
+        warn, warn_soft = "#f2cf63", "#3b3220"
+        scroll, scroll_hover = "#3e4550", "#56606e"
+        on_accent = "#15171b"
         accent_text = accent
 
-    accent_soft = blend(accent, surface, 0.86 if mode == "light" else 0.80)
+    selected = blend(accent, surface, 0.90 if mode == "light" else 0.86)
+    accent_soft = blend(accent, surface, 0.88 if mode == "light" else 0.82)
     accent_soft_strong = blend(accent, surface, 0.68 if mode == "light" else 0.60)
 
     return Palette(
@@ -361,7 +376,8 @@ def build_palette(mode: Optional[str] = None, accent: Optional[str] = None,
         accent_soft=accent_soft, accent_soft_strong=accent_soft_strong,
         selected=selected, sidebar=sidebar, log_bg=log_bg,
         danger=danger, danger_soft=danger_soft,
-        success=success, warn=warn,
+        success=success, success_soft=success_soft,
+        warn=warn, warn_soft=warn_soft,
         scroll=scroll, scroll_hover=scroll_hover,
     )
 
@@ -436,6 +452,47 @@ def _handle_asset(palette: Palette) -> str:
         return ""
 
 
+def _toggle_assets(palette: Palette):
+    """生成设置页「开关」小图（关 / 开），返回 (off, on) 的 QSS 路径。"""
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tag = "-".join((palette.mode, palette.accent.lstrip("#"),
+                        palette.surface.lstrip("#"), palette.on_accent.lstrip("#"),
+                        palette.text_muted.lstrip("#")))
+        off_path = CACHE_DIR / f"toggle-off-{tag}.png"
+        on_path = CACHE_DIR / f"toggle-on-{tag}.png"
+        if not (off_path.exists() and on_path.exists()):
+            from PyQt5.QtCore import QPointF, QRectF, Qt
+            from PyQt5.QtGui import QPainter, QPen, QPixmap
+            ratio = 2.0
+            w, h = 42, 24
+            for path, on in ((off_path, False), (on_path, True)):
+                pm = QPixmap(int(w * ratio), int(h * ratio))
+                pm.setDevicePixelRatio(ratio)
+                pm.fill(Qt.transparent)
+                p = QPainter(pm)
+                p.setRenderHint(QPainter.Antialiasing, True)
+                track = QRectF(1.0, 2.0, w - 2.0, h - 4.0)
+                if on:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(palette.accent))
+                else:
+                    p.setPen(QPen(QColor(palette.border_strong), 1.0))
+                    p.setBrush(QColor(palette.surface_alt))
+                p.drawRoundedRect(track, track.height() / 2.0, track.height() / 2.0)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(palette.on_accent if on else palette.text_muted))
+                cy = h / 2.0
+                kx = (w - 13.0) if on else 13.0
+                p.drawEllipse(QPointF(kx, cy), 6.6, 6.6)
+                p.end()
+                pm.save(str(path), "PNG")
+        return off_path.as_posix(), on_path.as_posix()
+    except Exception as exc:  # 图标生成失败不影响主题
+        log.warning("生成开关图标失败：%s", exc)
+        return "", ""
+
+
 def _qss(palette: Palette) -> str:
     tokens = palette.tokens()
     check = _check_asset(palette)
@@ -448,6 +505,9 @@ def _qss(palette: Palette) -> str:
         tokens["slider_handle"] = handle
     else:
         tokens["slider_handle"] = ""
+    toggle_off, toggle_on = _toggle_assets(palette)
+    tokens["toggle_off"] = toggle_off
+    tokens["toggle_on"] = toggle_on
     style = _style_file()
     if style is not None:
         template = Template(style.read_text(encoding="utf-8"))

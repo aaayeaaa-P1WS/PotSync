@@ -10,7 +10,8 @@ from PyQt5.QtCore import QSize, Qt, pyqtSignal
 from PyQt5.QtWidgets import (QButtonGroup, QFrame, QHBoxLayout, QLabel,
                              QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 
-from ui import appicon, icons
+from ui.widgets import AppLogo
+from ui import icons
 
 NAV_ITEMS = (
     (0, "home", "主页"),
@@ -25,7 +26,7 @@ class Sidebar(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("sidebar")
-        self.setFixedWidth(216)
+        self.setFixedWidth(224)
         self._buttons = {}
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
@@ -43,9 +44,7 @@ class Sidebar(QFrame):
         brand_layout = QHBoxLayout(brand)
         brand_layout.setContentsMargins(6, 0, 6, 14)
         brand_layout.setSpacing(10)
-        self._logo = QLabel()
-        self._logo.setFixedSize(30, 30)
-        self._logo.setScaledContents(True)
+        self._logo = AppLogo(34)
         brand_layout.addWidget(self._logo)
 
         text_box = QVBoxLayout()
@@ -140,7 +139,7 @@ class Sidebar(QFrame):
 
     def refresh(self, pal, mode: str, accent: str):
         """主题/强调色变化后重新生成图标。"""
-        self._logo.setPixmap(appicon.pixmap(30, accent, self.devicePixelRatioF()))
+        self._logo.refresh_palette(pal)
         for _index, (btn, kind) in self._buttons.items():
             btn.setIcon(icons.icon(kind, pal.text_dim, pal.accent_text, 18))
         is_dark = mode == "dark"

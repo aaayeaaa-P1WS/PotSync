@@ -43,6 +43,7 @@ from ui.notes_dialog import ask_update, show_notes
 from ui.room_page import build_room
 from ui.settings_page import build_settings
 from ui.sidebar import Sidebar
+from ui.widgets import refresh_theme, set_button_icon
 from version import APP_NAME, APP_VERSION
 import firewall
 import shortcuts
@@ -176,8 +177,8 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} 一起看 v{APP_VERSION} · PotPlayer 同步播放")
-        self.resize(1080, 720)
-        self.setMinimumSize(920, 600)
+        self.resize(1160, 780)
+        self.setMinimumSize(980, 640)
         # 半透明窗口：Win11 22H2+ 有 Mica 背板时才开，避免在旧系统上变成
         # “透出桌面、文字发虚”的廉价效果。
         self._translucent = theme.translucent_enabled()
@@ -521,6 +522,10 @@ class MainWindow(QMainWindow):
             glass_label.setText("已启用（Mica）" if pal.translucent else "已关闭")
         if getattr(self, "_members", None):
             self._on_members(self._members)
+        try:
+            refresh_theme(self, pal)
+        except Exception:  # noqa: BLE001 - 换色失败不影响功能
+            log.debug("刷新主题图标失败", exc_info=True)
         self.update()
 
     def _apply_window_icon(self, pal=None) -> None:
@@ -620,6 +625,8 @@ class MainWindow(QMainWindow):
             state = "wait"
         elif text.startswith("⚠") or text.startswith("偏差"):
             state = "warn"
+        elif text.startswith("未检测到"):
+            state = "idle"
         elif not text:
             state = "ok"
         if self.lblSync.property("state") != state:
@@ -1017,6 +1024,8 @@ class MainWindow(QMainWindow):
         lab = getattr(self, "lblReach", None)
         detail = getattr(self, "lblReachDetail", None)
         btn = getattr(self, "btnRetryTunnel", None)
+        panel = getattr(self, "reachPanel", None)
+        dot = getattr(self, "lblReachDot", None)
         if lab is None:
             return
         host_mode = self.chkHost.isChecked()
@@ -1026,18 +1035,26 @@ class MainWindow(QMainWindow):
                 detail.setVisible(False)
             if btn is not None:
                 btn.setVisible(False)
+            if panel is not None:
+                panel.setVisible(False)
             return
         state, text, desc = self._reach_text()
         lab.setVisible(True)
         lab.setText(text)
-        if lab.property("reach") != state:
-            lab.setProperty("reach", state)
-            style = lab.style()
-            style.unpolish(lab)
-            style.polish(lab)
+        # 面板 / 状态点 / 标题 一起换色（QSS: [reach="..."]）
+        for widget in (lab, detail, panel, dot):
+            if widget is None:
+                continue
+            if widget.property("reach") != state:
+                widget.setProperty("reach", state)
+                style = widget.style()
+                style.unpolish(widget)
+                style.polish(widget)
         if detail is not None:
             detail.setText(desc)
             detail.setVisible(bool(desc))
+        if panel is not None:
+            panel.setVisible(True)
         if btn is not None:
             btn.setText("重新连接")
             show_retry = bool(host_mode and self.chkTunnel.isChecked()
@@ -1315,13 +1332,17 @@ class MainWindow(QMainWindow):
     def _on_members(self, members: list) -> None:
         self._members = list(members or [])
         self.listMembers.clear()
-        muted = theme.current().text_muted if theme.current() else "#8b949e"
+        count = getattr(self, "lblMemberCount", None)
+        if count is not None:
+            count.setText(str(len(self._members)))
         for m in self._members:
-            name = m.get("name", "匿名")
+            name = str(m.get("name", "匿名") or "匿名")
             online = bool(m.get("online", True))
-            item = QListWidgetItem(name if online else f"{name}（离线，等待重连）")
+            item = QListWidgetItem(name)
+            item.setData(Qt.UserRole, name)
+            item.setData(Qt.UserRole + 1, online)
             if not online:
-                item.setForeground(QColor(muted))
+                item.setToolTip("离线，等待重连")
             self.listMembers.addItem(item)
 
     def _broadcast_state(self, state: dict) -> None:
@@ -1335,19 +1356,21 @@ class MainWindow(QMainWindow):
     def _on_local_state(self, snap: Optional[Snapshot]) -> None:
         if snap is None:
             if self.stack.currentIndex() == 1:
-                self.lblStatus.setText("状态：PotPlayer 未运行")
+                self.lblStatus.setText("PotPlayer 未运行")
             else:
-                self.lblStatus.setText("状态：未检测到 PotPlayer")
+                self.lblStatus.setText("未检测到 PotPlayer")
             return
         self._snap = snap
         self._snap_t = time.monotonic()
-        self.lblStatus.setText(f"状态：{STATUS_TEXT.get(snap.status, '未知')}")
-        self.btnToggle.setText("⏸ 暂停" if snap.status == STATUS_RUNNING else "▶ 播放")
-        media = snap.media or "（未打开文件）"
+        self.lblStatus.setText(STATUS_TEXT.get(snap.status, "未知"))
+        running = snap.status == STATUS_RUNNING
+        self.btnToggle.setText("暂停" if running else "播放")
+        set_button_icon(self.btnToggle, "pause" if running else "play",
+                        "on_accent", 15)
+        media = snap.media or "还没有打开视频"
         if media != self._last_media_shown:
             self._last_media_shown = media
-            dur = f"（{fmt_time(snap.duration)}）" if snap.duration else ""
-            self.lblMedia.setText(f"媒体：{media} {dur}")
+            self.lblMedia.setText(media)
         if snap.duration > 0:
             if self.slider.maximum() != snap.duration:
                 self.slider.setRange(0, snap.duration)
@@ -1390,6 +1413,15 @@ class MainWindow(QMainWindow):
             return
         from datetime import datetime
         self.txtLog.appendPlainText(f"[{datetime.now():%H:%M:%S}] {text}")
+
+    def _copy_log(self) -> None:
+        """把当前活动日志复制到剪贴板，方便发给开发者排查。"""
+        text = self.txtLog.toPlainText().strip()
+        if not text:
+            self.status.showMessage("还没有日志可复制", 2500)
+            return
+        QGuiApplication.clipboard().setText(text)
+        self.status.showMessage("已复制活动日志", 2500)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

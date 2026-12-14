@@ -3,7 +3,7 @@
 ; 自动更新与手动安装走同一套完整向导；安装前由 PrepareToInstall 结束现有 PotSync 进程。
 
 #define AppName "PotSync"
-#define AppVersion "2.7.0"
+#define AppVersion "3.0.0"
 #define AppExe "PotSync.exe"
 #define Publisher "PotSync"
 #define SetupBaseName "PotSync-Setup-" + AppVersion
@@ -35,9 +35,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=no
 RestartApplications=no
 ShowLanguageDialog=auto
-VersionInfoVersion=2.7.0.0
+VersionInfoVersion=3.0.0.0
 VersionInfoProductName={#AppName}
-VersionInfoProductVersion=2.7.0
+VersionInfoProductVersion=3.0.0
 VersionInfoDescription=PotSync 安装程序
 
 [Languages]

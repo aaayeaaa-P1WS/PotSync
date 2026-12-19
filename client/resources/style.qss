@@ -294,7 +294,10 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: t
 /* ---------- 状态栏 ---------- */
 
 QStatusBar {
-    background: transparent; border-top: 1px solid $border_a; min-height: 30px;
+    /* 状态栏在 QMainWindow 的中央部件之外：不能透明，否则半透明窗口时
+       这 30px 没有底色（浅色模式下会直接露出黑色）。用与侧栏一致的实色。 */
+    background: $status_a; color: $text_dim;
+    border-top: 1px solid $border_a; min-height: 30px;
 }
 QStatusBar::item { border: none; }
 QStatusBar QLabel { font-size: 12px; color: $text_muted; padding: 0 8px; }
@@ -302,6 +305,16 @@ QLabel#connLabel { font-weight: 600; }
 QLabel#connLabel[state="ok"] { color: $success; }
 QLabel#connLabel[state="warn"] { color: $warn; }
 QLabel#connLabel[state="bad"] { color: $danger; }
+
+/* 状态栏里的小按钮：连接中「取消」/ 重连中「停止重连」。沿用 4px 圆角描边样式，
+   但压到 24px 高，不抢正文按钮的层级。 */
+QPushButton#statusBtn {
+    background: transparent; color: $text; border: 1px solid $border_strong;
+    border-radius: $radius_small; padding: 0 10px; margin: 0 2px;
+    min-height: 24px; max-height: 24px; font-size: 12px; font-weight: 600;
+}
+QPushButton#statusBtn:hover { background: $surface_hover_a; border-color: $text_muted; }
+QPushButton#statusBtn:pressed { background: $surface_hover; color: $text_dim; }
 
 /* ---------- 提示浮层 / 对话框 ---------- */
 

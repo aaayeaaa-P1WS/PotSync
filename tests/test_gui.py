@@ -230,7 +230,8 @@ def main() -> int:
     w._update_reach()
     assert w.lblReach.text() == "正在连接公网…", w.lblReach.text()
     assert w.lblReach.property("reach") == "connecting"
-    assert w.btnRetryTunnel.isHidden(), "连接中不显示重试按钮"
+    assert not w.btnRetryTunnel.isHidden(), "公网连接中也要有取消按钮"
+    assert w.btnRetryTunnel.text() == "取消连接"
     assert "局域网已经可以加入" in w.lblReachDetail.text()
 
     w._tunnel_state = "failed"
@@ -296,6 +297,46 @@ def main() -> int:
     assert w._op is None and w.btnCreate.isEnabled() and w.opBar.isHidden()
     assert w.stack.currentIndex() == 0
     print("PASS  创建/加入可取消：取消立刻回到主页并恢复按钮")
+
+    # ---------- 3.0.1: 连接中 / 重连中都要有取消按钮 ----------
+    w._set_conn("warn", "● 连接中…")
+    assert not w.btnConnCancel.isHidden(), "连接中状态栏要显示取消按钮"
+    assert w.btnConnCancel.text() == "取消"
+    w._set_conn("warn", "● 重连中（第 2 次）")
+    assert w.btnConnCancel.text() == "停止重连"
+    w._set_conn("bad", "● 未连接")
+    assert w.btnConnCancel.isHidden(), "非连接状态不显示取消按钮"
+
+    w.room_code = ""
+    w._set_conn("warn", "● 重连中（第 3 次）")
+    w.btnConnCancel.click()
+    assert w._op is None and w.lblConn.text() == "● 未连接"
+    assert w.btnConnCancel.isHidden()
+
+    w.room_code = "AB12CD"
+    w._set_conn("warn", "● 重连中（第 2 次）")
+    w.btnConnCancel.click()
+    assert w.room_code == "" and w.stack.currentIndex() == 0
+    assert w.lblConn.text() == "● 未连接"
+    print("PASS  连接中 / 重连中可取消：停止重连、房间内退出重连回主页")
+
+    # 公网连接中：同一个「重新连接」按钮变成「取消连接」，点了只停隧道
+    w.chkHost.setChecked(True)
+    w.chkTunnel.setChecked(True)
+    w.room_code = "AB12CD"
+    w._tunnel_state = "starting"
+    w.public_endpoint = None
+    w._update_reach()
+    assert not w.btnRetryTunnel.isHidden() and w.btnRetryTunnel.text() == "取消连接"
+    w._retry_tunnel()          # 连接中 → 取消
+    assert w._tunnel_state == "off" and w.room_code == "AB12CD"
+    assert w.lblReach.text() == "公网未连接"
+    assert "已取消公网连接" in w.lblReachDetail.text()
+    assert w.btnRetryTunnel.text() == "重新连接"
+    assert not w.btnRetryTunnel.isHidden()
+    w.room_code = ""
+    w.chkTunnel.setChecked(False)
+    print("PASS  公网连接中可取消（留在房间，局域网仍可加入）")
 
     # 停止隧道（最坏要等几个子进程退出）必须放后台，界面线程不能等
     class _SlowTunnel:

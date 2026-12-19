@@ -25,7 +25,7 @@ from PyQt5.QtCore import QTimer, QUrl, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QDesktopServices, QGuiApplication, QIcon
 from PyQt5.QtWidgets import (
     QApplication, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow,
-    QStackedWidget, QStatusBar, QVBoxLayout, QWidget,
+    QPushButton, QStackedWidget, QStatusBar, QVBoxLayout, QWidget,
 )
 
 import diagnostics
@@ -452,6 +452,14 @@ class MainWindow(QMainWindow):
         self.lblConn.setProperty("state", "idle")
         self.lblRtt = QLabel("")
         self.status.addPermanentWidget(self.lblRtt)
+        # 连接中 / 重连中的「取消」按钮：状态栏里的上下文操作。
+        self.btnConnCancel = QPushButton("取消")
+        self.btnConnCancel.setObjectName("statusBtn")
+        self.btnConnCancel.setCursor(Qt.PointingHandCursor)
+        self.btnConnCancel.setFocusPolicy(Qt.NoFocus)
+        self.btnConnCancel.setVisible(False)
+        self.btnConnCancel.clicked.connect(self._cancel_connection)
+        self.status.addPermanentWidget(self.btnConnCancel)
         self.status.addPermanentWidget(self.lblConn)
         self._update_nav()
 
@@ -494,6 +502,20 @@ class MainWindow(QMainWindow):
             style = self.lblConn.style()
             style.unpolish(self.lblConn)
             style.polish(self.lblConn)
+        btn = getattr(self, "btnConnCancel", None)
+        if btn is not None:
+            # 正在执行创建 / 加入操作时，主页的进度条上已经有「取消」；
+            # 其余连接中 / 重连中状态才由状态栏这个按钮兜底，避免两个「取消」并排。
+            busy = state == "warn" and self._op is None
+            btn.setVisible(busy)
+            if busy:
+                reconnecting = "重连" in text
+                btn.setText("停止重连" if reconnecting else "取消")
+                if reconnecting:
+                    btn.setToolTip("停止自动重连，退出当前房间" if self.room_code
+                                   else "停止自动重连")
+                else:
+                    btn.setToolTip("取消当前连接")
 
     def _set_badge(self, text: str, kind: str = "muted") -> None:
         badge = getattr(self, "lblBadge", None)
@@ -702,6 +724,10 @@ class MainWindow(QMainWindow):
         if self._op is None:
             return
         self._op_cancel.set()
+        self._abort_connection()
+
+    def _abort_connection(self) -> None:
+        """停掉进行中的连接/重连，回到干净的未连接主页（取消与停止重连共用）。"""
         self._pending = None
         self._try_ports = []
         self._log("已取消当前操作")
@@ -715,6 +741,19 @@ class MainWindow(QMainWindow):
         self._set_badge("未连接", "bad")
         self._update_reach()
         self._go_home()
+
+    def _cancel_connection(self) -> None:
+        """状态栏的「取消 / 停止重连」：中断正在进行的连接或自动重连。"""
+        if self.room_code:
+            # 房间里的重连：停止重试就意味着离开房间，回到主页。
+            self._leave_room()
+            self.status.showMessage("已停止重连，已离开房间", 3000)
+            return
+        if self._op is not None:
+            self._cancel_op()
+            return
+        # 首次连接失败后进入的自动重连循环没有 op 在跑，也要能停下。
+        self._abort_connection()
 
     def _disconnect_net_async(self) -> None:
         """后台线程里做 net.disconnect() 的 join，界面不卡；期间新的连接请求会稍等。"""
@@ -1017,7 +1056,7 @@ class MainWindow(QMainWindow):
             return ("connected", "公网已连接", f"{url} · 本机已验证可以访问{tail}")
         if self._tunnel_state == "failed":
             return ("failed", "公网连接失败", "当前只有同一个网络能加入；可以点「重试公网」再试一次")
-        return ("off", "公网未连接", "")
+        return ("off", "公网未连接", "已取消公网连接；同一个网络里的朋友仍可以加入")
 
     def _update_reach(self) -> None:
         self._update_copy_link()
@@ -1056,9 +1095,19 @@ class MainWindow(QMainWindow):
         if panel is not None:
             panel.setVisible(True)
         if btn is not None:
-            btn.setText("重新连接")
-            show_retry = bool(host_mode and self.chkTunnel.isChecked()
-                              and state in ("failed", "unverified", "off"))
+            tunnel_on = bool(host_mode and self.chkTunnel.isChecked())
+            cancelling = bool(tunnel_on and state == "connecting"
+                              and self._tunnel_state == "starting")
+            if cancelling:
+                btn.setText("取消连接")
+                btn.setIcon(QIcon())
+                btn._ps_icon = None
+                btn.setToolTip("取消正在进行的公网连接尝试；同一个网络的朋友仍可以加入")
+            else:
+                btn.setText("重新连接")
+                set_button_icon(btn, "refresh", "text_dim", 14)
+                btn.setToolTip("重新尝试建立公网入口")
+            show_retry = bool(tunnel_on and (cancelling or state in ("failed", "unverified", "off")))
             btn.setVisible(show_retry)
 
     def _copy_link_ready(self) -> bool:
@@ -1117,11 +1166,25 @@ class MainWindow(QMainWindow):
         if not (self.chkHost.isChecked() and self.chkTunnel.isChecked()):
             self.status.showMessage("先在主页勾选「内网穿透」再重试", 4000)
             return
+        if self._tunnel_state == "starting":
+            self._cancel_tunnel()
+            return
         self.public_endpoint = None
         self._tunnel_state = "starting"
         self._public_ready_at = 0.0
         self._update_reach()
         self._start_tunnel(self._host_port or DEFAULT_PORT)
+
+    def _cancel_tunnel(self) -> None:
+        """取消正在进行的公网连接尝试：留在房间，同一个网络仍可加入。"""
+        if self._tunnel_state != "starting":
+            return
+        self._stop_tunnel()
+        self._tunnel_state = "off"
+        self._tunnel_msg = ""
+        self._log("已取消公网连接")
+        self.status.showMessage("已取消公网连接；同一个网络里的朋友仍可以加入", 5000)
+        self._update_reach()
 
     def _stop_tunnel(self) -> None:
         self._tunnel_epoch = getattr(self, "_tunnel_epoch", 0) + 1
@@ -1256,10 +1319,12 @@ class MainWindow(QMainWindow):
         else:
             self.status.showMessage(f"连接中断：{reason}", 4000)
 
-    def _on_disconnected(self, reason: str) -> None:
+    def _on_disconnected(self, reason: str, generation: int = -1) -> None:
         """连接线程彻底结束（主动关闭或已无法恢复）时的兜底。"""
         if self._closing:
             return
+        if generation >= 0 and generation != getattr(self.net, "_generation", generation):
+            return          # 旧连接线程的迟到信号：新的连接已经开始了，不能动它的状态
         if self._op is not None:
             self._end_op()
         self._set_conn("bad", "● 未连接")

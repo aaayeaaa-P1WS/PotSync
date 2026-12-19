@@ -79,6 +79,39 @@ def hline(parent=None) -> QFrame:
     return line
 
 
+class ElidedLabel(QLabel):
+    """单行 QLabel：放不下时在末尾省略，完整文字放进 tooltip。
+
+    普通的 wordWrap 对「很长的文件名 / URL」不会断开词中间，QLabel 的最小
+    宽度会把整页撑出窗口。这里给单行省略的版本（配合 Ignored 横向策略）。
+    """
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        self._full_text = ""
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(0)
+        self.setText(text or "")
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt API 名称
+        self._full_text = str(text or "")
+        self._apply_elide()
+
+    def fullText(self) -> str:
+        return self._full_text
+
+    def _apply_elide(self) -> None:
+        fm = self.fontMetrics()
+        width = max(0, self.contentsRect().width() - 2)
+        shown = fm.elidedText(self._full_text, Qt.ElideRight, width)
+        super().setText(shown)
+        self.setToolTip(self._full_text if shown != self._full_text else "")
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_elide()
+
+
 class IconTile(QLabel):
     """浅色圆角底座 + 线性图标（卡片标题、状态块用）。"""
 

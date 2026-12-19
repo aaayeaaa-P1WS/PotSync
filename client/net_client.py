@@ -87,7 +87,7 @@ class NetClient(QObject):
     sigConnecting = pyqtSignal(int, int)       # (第几次尝试, 等待毫秒)
     sigConnected = pyqtSignal()
     sigConnectionLost = pyqtSignal(str)        # 意外掉线（随后会自动重连）
-    sigDisconnected = pyqtSignal(str)          # 连接线程结束（用户主动关闭/无法恢复）
+    sigDisconnected = pyqtSignal(str, int)     # 连接线程结束（原因, 连接代次）
     sigError = pyqtSignal(str)                 # 可读错误信息
     sigRoomCreated = pyqtSignal(str, object, list)   # room, state|None, members
     sigRoomJoined = pyqtSignal(str, object, list)    # room, state|None, members
@@ -103,6 +103,7 @@ class NetClient(QObject):
         super().__init__(parent)
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._task = None          # _main 所在的 asyncio 任务（断开时可立刻取消）
         self._ws: Optional[websockets.ClientConnection] = None
         self._ping_task: Optional[asyncio.Task] = None
 
@@ -120,6 +121,8 @@ class NetClient(QObject):
         self._proxy_disabled = False
         self._local_close = False   # 本次断开是本地主动发起（切换服务器/退出）
         self._switching = False
+        self._generation = 0        # 每次启动新的网络线程 +1；迟到的旧信号据此丢弃
+        self._user_closed = False   # 主动 disconnect/shutdown 结束的线程不再发 sigDisconnected
 
     # ---------- 生命周期 ----------
 
@@ -152,31 +155,48 @@ class NetClient(QObject):
         if not host:
             return
         self._running = True
+        self._generation += 1
+        self._user_closed = False
+        generation = self._generation
         self._thread = threading.Thread(
-            target=self._thread_main, daemon=True, name="potsync-net")
+            target=self._thread_main, args=(generation,), daemon=True, name="potsync-net")
         self._thread.start()
 
     def shutdown(self) -> None:
         self._running = False
+        self._user_closed = True
         self._call(self._close())
+        self._cancel_main_task()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(1.5)
 
-    def _thread_main(self) -> None:
+    def _thread_main(self, generation: Optional[int] = None) -> None:
+        if generation is None:
+            generation = self._generation
         try:
             asyncio.run(self._main())
+        except asyncio.CancelledError:
+            pass
         except Exception as exc:
             log.exception("网络线程异常")
             self.sigError.emit(f"网络错误: {exc}")
         finally:
-            self._running = False
-            self._ws = None
-            self._loop = None
-            self.sigDisconnected.emit("连接已断开")
+            # 只有仍是最新代次的线程才能改共享状态 / 发断开信号；
+            # 取消后马上重连时，旧线程的收尾不能把新连接的状态清掉。
+            if generation == self._generation:
+                self._running = False
+                self._ws = None
+                self._loop = None
+                self._task = None
+                # 主动取消 / 离开房间时 GUI 已经自己把状态改好了；再发这个「兜底」
+                # 信号会打到下一个刚开始的创建/加入操作上（它会把新 op 结束掉）。
+                if not self._user_closed:
+                    self.sigDisconnected.emit("连接已断开", generation)
 
     async def _main(self, host: Optional[str] = None, port: Optional[int] = None) -> None:
         self._loop = asyncio.get_running_loop()
+        self._task = asyncio.current_task()
         if host is not None:            # 兼容直接调用（测试里注入固定地址）
             self._host, self._port = host, int(port or 443)
         attempt = 0
@@ -377,10 +397,27 @@ class NetClient(QObject):
         """
         self._running = False
         self._local_close = True
+        self._user_closed = True
         self._call(self._close())
+        self._cancel_main_task()
         thread = self._thread
         if join and thread is not None and thread is not threading.current_thread():
             thread.join(1.5)
+
+    def _cancel_main_task(self) -> None:
+        """打断 _main 正在等待的 asyncio.sleep（重连退避最长 30s）。
+
+        只把 _running 置 False 时，退避中的 sleep 还要睡满；如果取消后马上
+        重新连接，新旧两个网络线程会同时跑。这里直接取消 _main 所在的任务，
+        让线程立刻退出，取消 / 离开房间才能马上生效。
+        """
+        loop, task = self._loop, self._task
+        if loop is None or task is None or task.done():
+            return
+        try:
+            loop.call_soon_threadsafe(task.cancel)
+        except RuntimeError:
+            pass
 
     # ---------- 接收分发 ----------
 

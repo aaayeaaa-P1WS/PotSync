@@ -19,7 +19,7 @@ from PyQt5.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QLabel,
 
 import theme
 from ui.infobutton import attach_hint
-from ui.widgets import IconTile, ScrollPage, set_button_icon
+from ui.widgets import ElidedLabel, IconTile, ScrollPage, set_button_icon
 
 
 class MemberDelegate(QStyledItemDelegate):
@@ -219,9 +219,8 @@ class RoomPage(ScrollPage):
         mrow.addWidget(IconTile("film", 46, 24, "neutral"), 0, Qt.AlignTop)
         mcol = QVBoxLayout()
         mcol.setSpacing(2)
-        w.lblMedia = QLabel("—")
+        w.lblMedia = ElidedLabel("—")
         w.lblMedia.setObjectName("mediaName")
-        w.lblMedia.setWordWrap(True)
         w.lblStatus = QLabel("未检测到 PotPlayer")
         w.lblStatus.setObjectName("statusLine")
         w.lblStatus.setWordWrap(True)

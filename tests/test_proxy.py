@@ -560,7 +560,14 @@ def test_provider_commands_with_bridge_port():
                 "ServerAliveInterval=20", "ServerAliveCountMax=3"):
         assert opt in p_plain and opt in p_bridged, opt
     assert "-R" in p_plain and "-R" in p_bridged
-    print("PASS  bore/pinggy 带桥端口时命令正确，无桥时保持原命令")
+    # 反向转发必须写 127.0.0.1：Windows ssh 会把 localhost 先解析成 ::1，
+    # 而内嵌中继只监听 127.0.0.1 —— 写成 localhost 时隧道通了但请求到不了本地。
+    r_plain = p_plain[p_plain.index("-R") + 1]
+    r_bridged = p_bridged[p_bridged.index("-R") + 1]
+    assert r_plain == "0:127.0.0.1:8765", r_plain
+    assert r_bridged == "0:127.0.0.1:8765", r_bridged
+    assert "localhost" not in r_plain and "localhost" not in r_bridged
+    print("PASS  bore/pinggy 带桥端口时命令正确，无桥时保持原命令，-R 指 127.0.0.1")
 
 
 class BridgeProvider(tunnel.TunnelProvider):

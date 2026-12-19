@@ -542,7 +542,10 @@ class PinggyProvider(TunnelProvider):
             # 实际连本机 ProxyBridge；主机名别名保持 a.pinggy.io 的主机密钥语义
             cmd += ["-o", "HostName=127.0.0.1",
                     "-o", "HostKeyAlias=a.pinggy.io"]
-        cmd += ["-R", f"0:localhost:{local_port}", "a.pinggy.io"]
+        # 反向转发目标必须写死 IPv4 回环：Windows 的 ssh 会把 localhost 先解析成
+        # ::1，而内嵌中继只监听 127.0.0.1，隧道看着建好了、请求却到不了本地
+        # 服务（表现为 Pinggy 那侧直接断开）。写 127.0.0.1 才会真正转发。
+        cmd += ["-R", f"0:127.0.0.1:{local_port}", "a.pinggy.io"]
         return cmd
 
     def parse_line(self, line: str) -> Optional[PublicEndpoint]:
